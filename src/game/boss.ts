@@ -26,6 +26,13 @@ export function bossNose(b: BossState, warning = false): Box | null {
   return { x: b.facing > 0 ? x + 7 : x - 56, y: Math.floor(b.y / SUB) + 40, w: 49, h: 18 };
 }
 const overlaps = (a: Box, b: Box) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+export function damageBoss(b: BossState, damage: number, stagger = false): number {
+  if (b.phase === "defeated" || b.phase === "dormant" || (b.hitFlash > 0 && !stagger)) return 0;
+  b.hp = Math.max(0, b.hp - damage); b.hitFlash = 18;
+  if (b.hp === 0) { b.phase = "defeated"; b.timer = 0; b.projectiles = []; return EV_BOSS_HIT | EV_BOSS_DEFEAT; }
+  if (stagger) { b.phase = "recover"; b.timer = 90; }
+  return EV_BOSS_HIT;
+}
 export function updateBoss(arena: BossArena, b: BossState, p: Player, hits: (box: Box) => boolean): { events: number; lethal: boolean } {
   let events = 0;
   if (b.phase === "defeated") return { events, lethal: false };

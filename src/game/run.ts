@@ -5,7 +5,7 @@ import { createSim, hashState, step } from "./sim";
 
 export const MAX_LEVEL_FRAMES = 36_000; // ten minutes per world
 export const MAX_RLE_VALUES = 200_000;
-export const GAME_VERSION = "8";
+export const GAME_VERSION = "9";
 
 export function assertCurrentGameVersion(version: string) {
   if (version !== GAME_VERSION) throw new Error("تغيّرت قواعد اللعبة؛ حدّث الصفحة وابدأ جولة جديدة");

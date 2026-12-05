@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
 import { ArrowUp, ChevronsRight, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { C } from "@/game/sim";
 import { IN_ATTACK, IN_DASH, IN_JUMP } from "@/game/input";
 import { touchDirection, type TouchInputs, type TouchSettings } from "@/game/touchControls";
 
-export function MobileControls({ settings, inputs }: { settings: TouchSettings; inputs: TouchInputs }) {
+export function MobileControls({ settings, inputs, charge = 0, cooldown = 0 }: { settings: TouchSettings; inputs: TouchInputs; charge?: number; cooldown?: number }) {
   const zone = useRef<HTMLDivElement>(null);
   const stick = useRef<HTMLDivElement>(null);
   const knob = useRef<HTMLDivElement>(null);
@@ -42,7 +43,9 @@ export function MobileControls({ settings, inputs }: { settings: TouchSettings; 
     onPointerUp={e => setHeld(inputs.release(e.pointerId))}
     onPointerCancel={e => setHeld(inputs.release(e.pointerId))}
     onLostPointerCapture={e => setHeld(inputs.release(e.pointerId))}
-  ><Icon aria-hidden="true" /><span>{label}</span></Button>;
+  >{bit === IN_ATTACK && <svg className="touch-charge-ring" viewBox="0 0 64 64" aria-hidden="true" data-ready={charge >= C.chargeFrames} data-cooling={cooldown > 0}>
+    <circle cx="32" cy="32" r="29" fill="none" stroke="currentColor" strokeWidth="3" pathLength="100" strokeDasharray="100" strokeDashoffset={100 - 100 * (cooldown > 0 ? 1 - cooldown / C.finisherCooldown : charge / C.chargeFrames)} />
+  </svg>}<Icon aria-hidden="true" /><span>{label}</span></Button>;
 
   return <div className="touch-controls" dir="ltr" data-left-handed={settings.leftHanded}
     style={{ "--touch-scale": settings.size / 100, "--touch-opacity": settings.opacity / 100 } as CSSProperties}>
@@ -72,7 +75,7 @@ export function MobileControls({ settings, inputs }: { settings: TouchSettings; 
       </div>
     </div>
     <div className="touch-control-actions">
-      {action(IN_ATTACK, "ضرب", Sparkles, "attack")}
+      {action(IN_ATTACK, "طاقة", Sparkles, "attack")}
       {action(IN_DASH, "اندفاع", ChevronsRight, "dash")}
       {action(IN_JUMP, "قفز", ArrowUp, "jump")}
     </div>

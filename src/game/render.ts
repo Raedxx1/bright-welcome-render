@@ -1,7 +1,9 @@
 // Cosmetic-only renderer. Math.random is fine here: it never touches the sim.
+import { drawPlayerCombat, drawFinisherMeter } from "./combatRender";
 import { TILE, tileAt, type Level, type ThemeId } from "./level";
 import {
   EV_ATTACK,
+  EV_FINISHER,
   EV_BOMB,
   EV_CHECKPOINT,
   EV_DASH,
@@ -553,6 +555,11 @@ export class Renderer {
         this.burst(muzzle.x / SUB, muzzle.y / SUB, 8, [ENEMY_PALETTE.teal, ENEMY_PALETTE.white], 1.5, 1, 0, true);
       }
     }
+    if (s.events & EV_FINISHER) {
+      this.burst(cx, fy - 9, 28, [worldTheme("sky").topHi, worldTheme("factory").sun[0]], 3, 2, 0, true);
+      this.rings.push({ x: cx, y: fy - 9, r: 3, max: 36, color: worldTheme("factory").sun[0] });
+      if (!reducedMotion) { this.shake = 5; this.flash = 0.15; }
+    }
     if (s.events & EV_ATTACK) {
       this.burst(cx + p.facing * 8, fy - 9, 8, [fx.accent, "#ffffff", ...fx.dash], 1.7, 2, 0, true);
     }
@@ -999,6 +1006,8 @@ export class Renderer {
       ctx.restore();
     }
 
+    drawPlayerCombat(ctx, s, this.reducedMotion);
+
     // rings
     for (const r of this.rings) {
       r.r += (r.max - r.r) * 0.18 + 0.5;
@@ -1050,6 +1059,7 @@ export class Renderer {
     ctx.restore();
 
     ctx.drawImage(A.vignette, 0, 0, VIEW_W, VIEW_H);
+    if (!this.cinematic) drawFinisherMeter(ctx, s, VIEW_W);
     if (s.boss && !this.cinematic) {
       ctx.save(); ctx.translate((VIEW_W - 480) / 2, 0);
       drawBossHud(ctx, s.boss); ctx.restore();
@@ -1073,6 +1083,11 @@ function drawEnemy(ctx: CanvasRenderingContext2D, e: Enemy, t: number) {
   const state = e.state === "dead" ? (e.kind === "brute" ? "recover" : "hover") : e.state;
   const sprite = getEnemyCanvas(e.kind, state, phase);
   ctx.save();
+  if ((e.hurt ?? 0) > 0) ctx.globalAlpha = t % 4 < 2 ? .45 : 1;
+  if (e.kind === "brute" && e.state !== "dead") {
+    ctx.fillStyle = ENEMY_PALETTE.shade; ctx.fillRect(x - 8, bottom - 41, 16, 3);
+    ctx.fillStyle = ENEMY_PALETTE.amber; ctx.fillRect(x - 8, bottom - 41, (e.hp ?? 2) * 8, 3);
+  }
   if (e.state === "dead") ctx.globalAlpha = Math.max(0, e.timer / 24);
   if (e.state === "windup") {
     const box = enemyPunchBox(e, true);

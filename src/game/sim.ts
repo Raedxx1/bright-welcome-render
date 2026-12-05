@@ -3,7 +3,7 @@
 import { IN_AIM_DOWN, IN_AIM_LEFT, IN_AIM_RIGHT, IN_AIM_UP, IN_ATTACK, IN_DASH, IN_DOWN, IN_JUMP, IN_LEFT, IN_RIGHT, IN_UP } from "./input";
 import { TILE, tileAt, type Level } from "./level";
 import { collisionLevel, gateOpen, pressStageSwitches, stageHits, ziplinePoint } from "./stageMechanics";
-import { createBoss, hashBoss, updateBoss, type BossState } from "./boss";
+import { bossBody, damageBoss, createBoss, hashBoss, updateBoss, type BossState } from "./boss";
 
 export const SUB = 256;
 export const STEP_HZ = 60;
@@ -43,6 +43,11 @@ export const C = {
   respawnFrames: 30,
   attackCooldown: 24,
   attackFrames: 10,
+  chargeFrames: 30,
+  finisherCooldown: 180,
+  shotSpeed: 1536,
+  chargedSpeed: 2048,
+  shotLife: 45,
 } as const;
 
 // Shared attack timings and geometry: renderer and replay use the same values.
@@ -69,6 +74,9 @@ export const EV_KILL = 2048;
 export const EV_ENEMY_HIT = 4096;
 export const EV_SHOT_BREAK = 8192;
 export const EV_SWITCH = 16384;
+export const EV_PLAYER_SHOT = 262144;
+export const EV_CHARGE_READY = 524288;
+export const EV_FINISHER = 1048576;
 
 export interface Player {
   x: number;
@@ -92,6 +100,9 @@ export interface Player {
   attackHit: boolean;
   attackDirX: number;
   attackDirY: number;
+  charge: number;
+  finisherCooldown: number;
+  recoil: number;
 }
 
 export type EnemyKind = "brute" | "flyer";
@@ -112,6 +123,8 @@ export interface Enemy {
   cooldown: number;
   aimX: number;
   aimY: number;
+  hp?: number;
+  hurt?: number;
   arenaId?: number;
 }
 
@@ -121,6 +134,11 @@ export interface EnemyShot {
   vx: number;
   vy: number;
   life: number;
+}
+
+export interface PlayerShot extends EnemyShot {
+  charged: boolean;
+  hitEnemies: number[];
 }
 
 export interface SimState {
@@ -137,6 +155,7 @@ export interface SimState {
   events: number;
   enemies: Enemy[];
   shots: EnemyShot[];
+  playerShots: PlayerShot[];
   kills: number;
   boost: number;
   combatX: number;
@@ -174,6 +193,7 @@ function spawnPlayer(tx: number, ty: number): Player {
     attackHit: false,
     attackDirX: 1,
     attackDirY: 0,
+    charge: 0, finisherCooldown: 0, recoil: 0,
   };
 }
 
@@ -326,6 +346,7 @@ export function createSim(level: Level): SimState {
     events: 0,
     enemies: spawnEnemies(collisionLevel(level, 0)),
     shots: [],
+    playerShots: [],
     kills: 0,
     boost: 0,
     combatX: 0,
@@ -425,6 +446,8 @@ function die(s: SimState) {
   s.events |= EV_DIE;
   s.player.vx = 0;
   s.player.vy = 0;
+  s.player.charge = 0;
+  s.playerShots = [];
 }
 
 function attackHitsBox(p: Player, box: Box, reach = 44, halfWidth = 10): boolean {
@@ -489,6 +512,21 @@ function breakShot(s: SimState, shot: EnemyShot) {
 
 function updatePlayerAttack(level: Level, s: SimState, input: number, pressed: number) {
   const p = s.player;
+  if (p.finisherCooldown > 0) p.finisherCooldown--;
+  if (p.recoil > 0) p.recoil--;
+  if ((input & IN_ATTACK) && p.finisherCooldown === 0) {
+    const previousCharge = p.charge;
+    p.charge = Math.min(C.chargeFrames, p.charge + 1);
+    if (previousCharge < C.chargeFrames && p.charge === C.chargeFrames) s.events |= EV_CHARGE_READY;
+  } else if (!(input & IN_ATTACK)) {
+    if (p.charge >= C.chargeFrames && p.finisherCooldown === 0) {
+      firePlayerShot(s, true);
+      p.finisherCooldown = C.finisherCooldown;
+      p.recoil = 16;
+      s.events |= EV_FINISHER;
+    }
+    p.charge = 0;
+  }
   if (p.attackCooldown > 0) p.attackCooldown--;
   if ((pressed & IN_ATTACK) !== 0 && p.attackCooldown === 0) {
     const mouseAimX = Number((input & IN_AIM_RIGHT) !== 0) - Number((input & IN_AIM_LEFT) !== 0);
@@ -505,6 +543,7 @@ function updatePlayerAttack(level: Level, s: SimState, input: number, pressed: n
     p.attackCooldown = C.attackCooldown;
     p.attackHit = false;
     s.events |= EV_ATTACK;
+    firePlayerShot(s, false);
   }
   if (p.attackTimer <= 0) return;
   p.attackTimer++;
@@ -520,6 +559,54 @@ function updatePlayerAttack(level: Level, s: SimState, input: number, pressed: n
   if (p.attackTimer >= C.attackFrames) p.attackTimer = 0;
 }
 
+function firePlayerShot(s: SimState, charged: boolean) {
+  const p = s.player;
+  const speed = charged ? C.chargedSpeed : C.shotSpeed;
+  const diagonal = p.attackDirX !== 0 && p.attackDirY !== 0;
+  const component = diagonal ? Math.trunc(speed * 181 / 256) : speed;
+  s.playerShots.push({ x: p.x + 5 * SUB, y: p.y + 9 * SUB,
+    vx: p.attackDirX * component, vy: p.attackDirY * component,
+    life: C.shotLife, charged, hitEnemies: [] });
+  s.events |= EV_PLAYER_SHOT;
+}
+
+function updatePlayerShots(level: Level, s: SimState) {
+  for (const shot of s.playerShots) {
+    shot.life--;
+    const x = shot.x, y = shot.y;
+    const count = Math.max(1, Math.ceil(Math.max(Math.abs(shot.vx), Math.abs(shot.vy)) / SUB));
+    for (let i = 1; i <= count && shot.life > 0; i++) {
+      shot.x = x + Math.trunc(shot.vx * i / count);
+      shot.y = y + Math.trunc(shot.vy * i / count);
+      const r = shot.charged ? 9 : 3;
+      const box = { x: Math.floor(shot.x / SUB) - r, y: Math.floor(shot.y / SUB) - r, w: r * 2, h: r * 2 };
+      if (solidIn(level, box)) { breakShot(s, shot); break; }
+      for (const [index, enemy] of s.enemies.entries()) {
+        if (enemy.state === "dead" || shot.hitEnemies.includes(index) || !overlaps(box, enemyBox(enemy))) continue;
+        shot.hitEnemies.push(index);
+        enemy.hp = Math.max(0, (enemy.hp ?? (enemy.kind === "brute" ? 2 : 1)) - (shot.charged ? 99 : 1));
+        if (enemy.hp === 0) killEnemy(s, enemy);
+        else { enemy.hurt = 12; enemy.state = enemy.kind === "brute" ? "recover" : "throw"; enemy.timer = 0; enemy.cooldown = 30; s.combatX = box.x; s.combatY = box.y; s.events |= EV_SHOT_BREAK; }
+        if (!shot.charged) { shot.life = 0; break; }
+      }
+      for (const enemyShot of s.shots) {
+        if (enemyShot.life > 0 && overlaps(box, { x: Math.floor(enemyShot.x / SUB) - 3, y: Math.floor(enemyShot.y / SUB) - 3, w: 6, h: 6 })) breakShot(s, enemyShot);
+      }
+      const boss = s.boss;
+      if (shot.life > 0 && boss && boss.phase !== "dormant" && boss.phase !== "defeated") {
+        for (const enemyShot of boss.projectiles) {
+          if (enemyShot.life > 0 && overlaps(box, { x: Math.floor(enemyShot.x / SUB) - 6, y: Math.floor(enemyShot.y / SUB) - 6, w: 12, h: 12 })) breakShot(s, enemyShot);
+        }
+        if (overlaps(box, bossBody(boss))) {
+          s.events |= damageBoss(boss, shot.charged ? 4 : 1, shot.charged);
+          breakShot(s, shot);
+        }
+      }
+    }
+  }
+  s.playerShots = s.playerShots.filter(shot => shot.life > 0);
+}
+
 function updateEnemies(level: Level, s: SimState) {
   const p = s.player;
   const pb = playerBox(p);
@@ -532,6 +619,7 @@ function updateEnemies(level: Level, s: SimState) {
     const dx = pb.x + Math.floor(pb.w / 2) - (eb.x + Math.floor(eb.w / 2));
     const dy = pb.y + Math.floor(pb.h / 2) - (eb.y + Math.floor(eb.h / 2));
     if (e.cooldown > 0) e.cooldown--;
+    if ((e.hurt ?? 0) > 0) e.hurt = (e.hurt ?? 0) - 1;
     e.timer++;
 
     if (e.kind === "brute") {
@@ -700,6 +788,7 @@ export function step(level: Level, s: SimState, input: number): SimState {
       s.enemies = spawnEnemies(collisionLevel(level, s.switchMask, s.combatMask));
       for (const enemy of s.enemies) if (enemy.arenaId !== undefined && (s.combatMask & (1 << enemy.arenaId))) enemy.state = "dead";
       s.shots = [];
+      s.playerShots = [];
       s.boost = 0;
       if (level.boss && s.boss?.phase !== "defeated") s.boss = createBoss(level.boss);
     }
@@ -810,7 +899,7 @@ export function step(level: Level, s: SimState, input: number): SimState {
     }
 
     if (released & IN_JUMP && p.canCut && p.vy < 0) {
-      p.vy = Math.trunc(p.vy / 2);
+      p.vy = Math.trunc(p.vy * 3 / 4);
       p.canCut = false;
     }
 
@@ -858,6 +947,7 @@ export function step(level: Level, s: SimState, input: number): SimState {
   }
   const required = (level.mechanics?.switches ?? []).reduce((mask, button) => mask | (1 << button.id), 0);
   if (level.boss && s.boss) {
+    updatePlayerShots(level, s);
     const result = updateBoss(level.boss, s.boss, p, box => attackHitsBox(p, box));
     s.events |= result.events;
     if (result.lethal) { die(s); return s; }
@@ -868,6 +958,7 @@ export function step(level: Level, s: SimState, input: number): SimState {
     s.events |= EV_FINISH;
     return s;
   }
+  if (!level.boss) updatePlayerShots(level, s);
   updateEnemies(level, s);
   for (const gate of level.mechanics?.gates ?? []) {
     if (gate.arenaId === undefined) continue;
@@ -879,9 +970,10 @@ export function step(level: Level, s: SimState, input: number): SimState {
 
 export function hashState(s: SimState): string {
   const p = s.player;
-  const enemies = s.enemies.map((e) => `${e.kind}:${e.state}:${e.x}:${e.y}:${e.facing}:${e.timer}:${e.cooldown}:${e.aimX}:${e.aimY}`).join(";");
+  const enemies = s.enemies.map((e) => `${e.kind}:${e.state}:${e.x}:${e.y}:${e.facing}:${e.timer}:${e.cooldown}:${e.aimX}:${e.aimY}:${e.hp ?? (e.kind === "brute" ? 2 : 1)}:${e.hurt ?? 0}`).join(";");
   const shots = s.shots.map((shot) => `${shot.x}:${shot.y}:${shot.vx}:${shot.vy}:${shot.life}`).join(";");
-  const hash = [s.frame, p.x, p.y, p.vx, p.vy, p.facing, p.attackTimer, p.attackCooldown, p.attackHit ? 1 : 0, p.attackDirX, p.attackDirY, s.deadTimer, s.deaths, s.kills, s.boost, enemies, shots, s.finished ? 1 : 0, s.finishFrame, s.checkpointTile, s.switchMask, s.checkpointSwitchMask, s.combatMask, s.checkpointCombatMask, s.zipline, s.zipProgress, s.zipCooldown].join(",");
+  const playerShots = s.playerShots.map(shot => `${shot.x}:${shot.y}:${shot.vx}:${shot.vy}:${shot.life}:${Number(shot.charged)}:${shot.hitEnemies.join(".")}`).join(";");
+  const hash = [p.charge, p.finisherCooldown, p.recoil, playerShots, s.frame, p.x, p.y, p.vx, p.vy, p.facing, p.attackTimer, p.attackCooldown, p.attackHit ? 1 : 0, p.attackDirX, p.attackDirY, s.deadTimer, s.deaths, s.kills, s.boost, enemies, shots, s.finished ? 1 : 0, s.finishFrame, s.checkpointTile, s.switchMask, s.checkpointSwitchMask, s.combatMask, s.checkpointCombatMask, s.zipline, s.zipProgress, s.zipCooldown].join(",");
   return s.boss ? `${hash},${hashBoss(s.boss)}` : hash;
 }
 

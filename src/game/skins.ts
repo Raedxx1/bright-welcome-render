@@ -3,7 +3,7 @@
 // Skins never touch the deterministic sim (hitbox and physics are identical for every skin).
 
 export type SkinId = "dream" | "batoot" | "dreambot" | "shawarma" | "mohammed" | "mizix" | "kemo";
-export const POSE_STATES = ["idle", "run", "air", "dash", "attack", "crouch", "slide", "wallslide", "walljump", "jump", "doublejump", "fall", "land", "brake", "spring", "zipline"] as const;
+export const POSE_STATES = ["idle", "run", "air", "dash", "attack", "crouch", "slide", "wallslide", "walljump", "jump", "doublejump", "fall", "land", "brake", "spring", "zipline", "charge", "finisher"] as const;
 export type PoseState = typeof POSE_STATES[number];
 
 export interface Pose {
@@ -684,7 +684,7 @@ export function paintSkin(def: SkinDef, pose: Pose): Grid | null {
   const st = pose.st;
   const airborne = ["wallslide", "walljump", "jump", "doublejump", "fall", "spring", "zipline"].includes(st);
   const low = st === "slide" || st === "crouch" || st === "land";
-  def.paint(base, { st: airborne ? "air" : low || st === "brake" ? "run" : st, ph: Math.floor(ph / 2) });
+  def.paint(base, { st: st === "charge" || st === "finisher" ? "attack" : airborne ? "air" : low || st === "brake" ? "run" : st, ph: Math.floor(ph / 2) });
   const g = new Grid();
   for (let y = 0; y < base.h; y++) {
     for (let x = 0; x < base.w; x++) {
@@ -692,7 +692,13 @@ export function paintSkin(def: SkinDef, pose: Pose): Grid | null {
       if (!col) continue;
       let dx = 0;
       let dy = 0;
-      if (st === "slide") {
+      if (st === "charge") {
+        dx = y < 19 ? -1 : (x < 12 ? -1 : 1);
+        dy = y < 14 ? 1 : 0;
+      } else if (st === "finisher") {
+        dx = y < 20 ? -Math.max(0, 3 - Math.floor(ph / 2)) : 0;
+        dy = y < 14 ? 1 : 0;
+      } else if (st === "slide") {
         // Low tackle: face stays upright, torso reclines and legs extend forward.
         if (y >= 20) continue;
         dx = y < 14 ? -4 : Math.round((y - 16) * 0.6) - 2;
@@ -743,7 +749,12 @@ export function paintSkin(def: SkinDef, pose: Pose): Grid | null {
   const sleeve = base.get(7, 17) ?? base.get(12, 19) ?? def.outline;
   const hand = base.get(19, 18) ?? base.get(15, 17) ?? sleeve;
   const shoe = base.get(9, 22) ?? def.outline;
-  if (st === "slide") {
+  if (st === "charge" || st === "finisher") {
+    const extended = st === "finisher" ? 22 : 15 + Math.floor(ph / 3);
+    g.line(7, 16, extended - 2, 15, sleeve);
+    g.line(17, 17, extended, 14, sleeve);
+    g.rect(extended - 1, 13, 2, 3, hand);
+  } else if (st === "slide") {
     g.line(9, 20, 18, 21, sleeve);
     g.line(9, 21, 19, 22, sleeve);
     g.rect(19, 20 + ph % 2, 3, 3, shoe);

@@ -423,3 +423,7 @@
   --world-sky-light: oklch(0.97 0.015 215);
   --world-sky-growth: oklch(0.75 0.06 190);
 }
+
+.touch-control-button svg.touch-charge-ring { position: absolute; inset: -5%; width: 110% !important; height: 110% !important; transform: rotate(-90deg); pointer-events: none; color: var(--stage-charge); }
+.touch-charge-ring[data-cooling="true"] { color: var(--stage-ready) !important; opacity: .65; }
+.touch-charge-ring[data-ready="true"] { filter: drop-shadow(0 0 3px var(--stage-charge)); }

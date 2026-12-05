@@ -93,6 +93,6 @@ describe("Khashmrita boss encounter", () => {
     expect(verifySegment(world, bossReplay, 2).finishFrame).toBe(s.frame);
   });
   it("rejects recordings from the previous boss-free rules", () => {
-    expect(GAME_VERSION).toBe("8"); expect(() => assertCurrentGameVersion("7")).toThrow("تغيّرت قواعد اللعبة");
+    expect(GAME_VERSION).toBe("9"); expect(() => assertCurrentGameVersion("7")).toThrow("تغيّرت قواعد اللعبة");
   });
 });

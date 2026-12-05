@@ -58,3 +58,5 @@ use the editor.
 - The old bomb button is now a mid-air double jump on the jump key (EV_BOMB still marks it); bombWall heights rely on C.bombV.
 - Official runs require an authenticated profile, a server-created run and canvas video; replay every campaign entry before marking pending.
 - Approved results are public one-per-player; pending videos are private to their owner and reviewers, and moderator decisions go through the transactional review_speedrun RPC with audit history.
+
+- Combat state stays in sim; painters only read it.

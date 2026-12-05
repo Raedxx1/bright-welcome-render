@@ -22,6 +22,7 @@ import {
   formatTime,
   hashState,
   EV_ATTACK,
+  EV_PLAYER_SHOT, EV_CHARGE_READY, EV_FINISHER,
   EV_BOMB,
   EV_CHECKPOINT,
   EV_DASH,
@@ -226,6 +227,7 @@ export function GameCanvas() {
   const [screen, setScreen] = useState<Screen>({ kind: "menu" });
   const [welcomeOpen, setWelcomeOpen] = useState(false);
   const welcomeOpenRef = useRef(false);
+  const [combatHud, setCombatHud] = useState({ charge: 0, cooldown: 0 });
   const [hud, setHud] = useState<Hud>({ frames: 0, deaths: 0, kills: 0, boost: 0, switchMask: 0 });
   const [sound, setSound] = useState<AudioSettings>(DEFAULT_AUDIO);
   const [controls, setControls] = useState<ControlSettings>(() => defaultControlSettings());
@@ -795,6 +797,9 @@ export function GameCanvas() {
           recordGameplayStep(lv, s, recRef.current, input, cinematicRef.current);
           rendererRef.current.onEvents(s, reduced);
           const ev = s.events;
+          if (ev & EV_FINISHER) audio.sfx("finisher");
+          else if (ev & EV_PLAYER_SHOT) audio.sfx("shot");
+          if (ev & EV_CHARGE_READY) audio.sfx("charge");
           if (ev & EV_ATTACK) audio.sfx("punch");
           if (ev & EV_KILL) audio.sfx("kill");
           if (ev & EV_BOMB) audio.sfx("boom");
@@ -824,6 +829,7 @@ export function GameCanvas() {
           }
         }
         if (++hudTick % 6 === 0) {
+          setCombatHud({ charge: s.player.charge, cooldown: s.player.finisherCooldown });
           setHud({ frames: s.frame, deaths: s.deaths, kills: s.kills, boost: s.boost, switchMask: s.switchMask });
           setBossHealth(s.boss && s.boss.phase !== "dormant" ? { hp: s.boss.hp, playerHp: s.boss.playerHp } : null);
         }
@@ -1559,7 +1565,7 @@ export function GameCanvas() {
         </div>
       )}
       {playing && !cinematic && !paused && (
-        <MobileControls settings={touchSettings} inputs={touchInputsRef.current} />
+        <MobileControls settings={touchSettings} inputs={touchInputsRef.current} charge={combatHud.charge} cooldown={combatHud.cooldown} />
       )}
     </div>
   );

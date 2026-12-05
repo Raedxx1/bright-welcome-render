@@ -154,12 +154,24 @@ class GameAudio {
     src.start(at);
   }
 
-  sfx(kind: "jump" | "dash" | "boom" | "die" | "spring" | "checkpoint" | "finish" | "punch" | "kill") {
+  sfx(kind: "jump" | "dash" | "boom" | "die" | "spring" | "checkpoint" | "finish" | "punch" | "kill" | "shot" | "charge" | "finisher") {
     const ctx = this.ctx;
     const out = this.sfxGain;
     if (!ctx || !out || this.settings.sfx === 0) return;
     const t = ctx.currentTime;
     switch (kind) {
+      case "shot":
+        this.note(out, "square", 1200, t, 0.10, 0.25, 320);
+        break;
+      case "charge":
+        this.note(out, "triangle", 480, t, 0.18, 0.4, 960);
+        this.note(out, "sine", 960, t + 0.10, 0.15, 0.3, 1440);
+        break;
+      case "finisher":
+        this.noise(out, t, 0.32, 0.8, 1800);
+        this.note(out, "sawtooth", 240, t, 0.30, 0.5, 45);
+        this.note(out, "square", 1500, t, 0.16, 0.2, 300);
+        break;
       case "jump":
         this.note(out, "square", 330, t, 0.12, 0.5, 660);
         break;
