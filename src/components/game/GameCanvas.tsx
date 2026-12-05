@@ -40,6 +40,7 @@ import {
 import { AR } from "@/game/strings.ar";
 import { RunVideoRecorder } from "@/game/video";
 import { DEFAULT_SKIN, SKINS, SKIN_STORAGE_KEY, isSkinId, skinById, type SkinId } from "@/game/skins";
+import { shouldPauseForFullscreenExit, shouldPauseForVisibility, type PauseReason } from "@/game/pause";
 import { BOSS_SEEN_KEY, cinematicLine, createCinematic, advanceCinematic, recordGameplayStep, type BossCinematic, type CinematicKind } from "@/game/bossCinematic";
 import { EV_BOSS_HIT, EV_BOSS_HURT, EV_BOSS_DEFEAT } from "@/game/boss";
 import { SkinPreview } from "./SkinPreview";
@@ -191,6 +192,7 @@ const WELCOME_KEY = "xdm-welcome-seen-v1";
 
 export function GameCanvas() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const gameRootRef = useRef<HTMLDivElement>(null);
   const areaRef = useRef<HTMLDivElement>(null);
   const keysRef = useRef(0);
   const touchRef = useRef(0);
@@ -206,6 +208,13 @@ export function GameCanvas() {
   const recRef = useRef(new InputRecorder());
   const rendererRef = useRef(new Renderer());
   const runningRef = useRef(false);
+  const pausedRef = useRef(false);
+  const wasFullscreenRef = useRef(false);
+  const [paused, setPaused] = useState(false);
+  const [pauseReason, setPauseReason] = useState<PauseReason>("manual");
+  const pauseReasonRef = useRef<PauseReason>("manual");
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fullscreenMessage, setFullscreenMessage] = useState("");
   const skinRef = useRef<SkinId>(DEFAULT_SKIN);
   const [skinId, setSkinId] = useState<SkinId>(DEFAULT_SKIN);
   const [hoverSkin, setHoverSkin] = useState<SkinId | null>(null);
@@ -354,7 +363,55 @@ export function GameCanvas() {
   const doneFrames = splits.reduce((a, s) => a + s.frames, 0);
   const doneDeaths = splits.reduce((a, s) => a + s.deaths, 0);
 
+  const pauseGame = useCallback((reason: PauseReason = "manual") => {
+    if (!runningRef.current || pausedRef.current) return;
+    pausedRef.current = true;
+    setPaused(true);
+    pauseReasonRef.current = reason;
+    setPauseReason(reason);
+    keysRef.current = 0;
+    touchRef.current = 0;
+    mouseButtonsRef.current = 0;
+    joystickPointerRef.current = null;
+    if (joystickKnobRef.current) {
+      joystickKnobRef.current.style.left = "50%";
+      joystickKnobRef.current.style.top = "50%";
+    }
+    videoRef.current?.pause();
+  }, []);
+
+  const resumeGame = useCallback(() => {
+    if (!pausedRef.current || document.hidden) return;
+    keysRef.current = 0;
+    touchRef.current = 0;
+    mouseButtonsRef.current = 0;
+    pausedRef.current = false;
+    setPaused(false);
+    videoRef.current?.resume();
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    setFullscreenMessage("");
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+        return;
+      }
+      const target = gameRootRef.current;
+      if (!target?.requestFullscreen) {
+        setFullscreenMessage("متصفحك ما يدعم ملء الشاشة هنا. جرّب Chrome على الجوال.");
+        return;
+      }
+      await target.requestFullscreen({ navigationUI: "hide" });
+    } catch {
+      setFullscreenMessage("المتصفح رفض ملء الشاشة. اضغط الزر مرة ثانية أو جرّب Chrome.");
+    }
+  }, []);
+
   const loadLevel = useCallback((lv: Level) => {
+    pausedRef.current = false;
+    setPaused(false);
+    setFullscreenMessage("");
     cinematicRef.current = null; setCinematic(null); setBossHealth(null);
     bossIntroPlayedRef.current = false; bossDefeatPlayedRef.current = false;
     levelRef.current = lv;
@@ -489,6 +546,9 @@ export function GameCanvas() {
   const toMenu = useCallback(() => {
     cinematicRef.current = null; rendererRef.current.cinematic = null; setCinematic(null);
     runningRef.current = false;
+    pausedRef.current = false;
+    setPaused(false);
+    setFullscreenMessage("");
     cancelActiveRun();
     setScreen({ kind: "menu" });
     audio.playMusic("menu");
@@ -547,8 +607,8 @@ export function GameCanvas() {
   // keyboard
   const screenRef = useRef(screen);
   screenRef.current = screen;
-  const actionsRef = useRef({ restart, toMenu, nextLevel, startSpeedrun });
-  actionsRef.current = { restart, toMenu, nextLevel, startSpeedrun };
+  const actionsRef = useRef({ restart, toMenu, nextLevel, startSpeedrun, pauseGame, resumeGame });
+  actionsRef.current = { restart, toMenu, nextLevel, startSpeedrun, pauseGame, resumeGame };
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
       const rebinding = bindingKeyRef.current;
@@ -574,7 +634,23 @@ export function GameCanvas() {
           dismissWelcome();
           return;
         }
-        actionsRef.current.toMenu();
+        e.preventDefault();
+        if (sc === "play" && runningRef.current) {
+          if (pausedRef.current) {
+            // Some browsers dispatch the same Escape after fullscreenchange.
+            // Consume it once instead of instantly undoing the automatic pause.
+            if (pauseReasonRef.current === "fullscreen") {
+              pauseReasonRef.current = "manual";
+              setPauseReason("manual");
+            } else {
+              actionsRef.current.resumeGame();
+            }
+          } else {
+            actionsRef.current.pauseGame("manual");
+          }
+        } else {
+          actionsRef.current.toMenu();
+        }
         return;
       }
       if (
@@ -614,14 +690,33 @@ export function GameCanvas() {
     const blur = () => {
       keysRef.current = 0;
       mouseButtonsRef.current = 0;
+      actionsRef.current.pauseGame("background");
+    };
+    const visibility = () => {
+      if (shouldPauseForVisibility(document.hidden)) actionsRef.current.pauseGame("background");
+    };
+    const pagehide = () => actionsRef.current.pauseGame("background");
+    const fullscreen = () => {
+      const active = document.fullscreenElement !== null;
+      if (shouldPauseForFullscreenExit(wasFullscreenRef.current, active)) {
+        actionsRef.current.pauseGame("fullscreen");
+      }
+      wasFullscreenRef.current = active;
+      setIsFullscreen(active);
     };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
     window.addEventListener("blur", blur);
+    window.addEventListener("pagehide", pagehide);
+    document.addEventListener("visibilitychange", visibility);
+    document.addEventListener("fullscreenchange", fullscreen);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
       window.removeEventListener("blur", blur);
+      window.removeEventListener("pagehide", pagehide);
+      document.removeEventListener("visibilitychange", visibility);
+      document.removeEventListener("fullscreenchange", fullscreen);
     };
   }, []);
 
@@ -650,13 +745,16 @@ export function GameCanvas() {
       const padRight = (pad?.axes[0] ?? 0) > 0.55 || !!pad?.buttons[padMap.right]?.pressed;
       const padUp = (pad?.axes[1] ?? 0) < -0.55 || !!pad?.buttons[padMap.up]?.pressed;
       const padDown = (pad?.axes[1] ?? 0) > 0.55 || !!pad?.buttons[padMap.down]?.pressed;
-      if (!runningRef.current && pad) {
+      if ((!runningRef.current || pausedRef.current) && pad) {
         if (padConfirm && !uiPad.confirm) {
           const buttons = Array.from(areaRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
           const focused = buttons.find((button) => button === document.activeElement);
           (focused ?? buttons[0])?.click();
         }
-        if (padBack && !uiPad.back && screenRef.current.kind !== "menu") actionsRef.current.toMenu();
+        if (padBack && !uiPad.back && screenRef.current.kind !== "menu") {
+          if (pausedRef.current) actionsRef.current.resumeGame();
+          else actionsRef.current.toMenu();
+        }
         const navDirection =
           !uiPad.right && padRight || !uiPad.down && padDown ? 1 :
           !uiPad.left && padLeft || !uiPad.up && padUp ? -1 : 0;
@@ -668,7 +766,9 @@ export function GameCanvas() {
           }
         }
       }
-      if (runningRef.current && cinematicRef.current) {
+      if (runningRef.current && pausedRef.current) {
+        acc = 0;
+      } else if (runningRef.current && cinematicRef.current) {
         acc = 0;
         const scene = cinematicRef.current;
         scene.elapsed += dt;
@@ -821,7 +921,7 @@ export function GameCanvas() {
   statsRef.current = { baseFrames: doneFrames, baseDeaths: doneDeaths, levelLabel };
 
   return (
-    <div className="relative h-full w-full min-h-0 overflow-hidden">
+    <div ref={gameRootRef} className="relative h-full w-full min-h-0 overflow-hidden bg-background">
       <div ref={areaRef} className="absolute inset-0">
         <div
           className="relative h-full w-full overflow-hidden bg-background"
@@ -1352,6 +1452,37 @@ export function GameCanvas() {
             </>
           )}
 
+          {playing && paused && (
+            <div className="absolute inset-0 z-[70] flex flex-col items-center justify-center gap-3 overflow-y-auto bg-background/90 p-4 text-center backdrop-blur-sm">
+              <section role="dialog" aria-modal="true" aria-labelledby="pause-title" className="flex w-full max-w-md flex-col items-center gap-3 rounded-2xl border-2 border-primary/50 bg-card/95 p-5 shadow-2xl">
+                <h2 id="pause-title" className="text-3xl font-black text-primary">⏸ {AR.pause}</h2>
+                <p className="text-sm font-bold text-muted-foreground">
+                  {pauseReason === "manual"
+                    ? "اللعب والمؤقت والفيديو متوقفين."
+                    : pauseReason === "fullscreen"
+                      ? "وقفنا اللعبة لأنك طلعت من ملء الشاشة."
+                      : "وقفنا اللعبة لأنك انتقلت لصفحة أو نافذة ثانية."}
+                </p>
+                <Button type="button" autoFocus onClick={resumeGame} className={`h-auto w-full ${bigBtn}`}>
+                  {AR.resume}
+                </Button>
+                <div className="grid w-full grid-cols-2 gap-2">
+                  <button type="button" onClick={() => void toggleFullscreen()} className="rounded-xl border-2 border-primary/50 bg-card/60 px-2 py-3 text-sm font-bold hover:bg-card md:text-base">
+                    {isFullscreen ? "إنهاء ملء الشاشة" : "ملء الشاشة ⛶"}
+                  </button>
+                  <button type="button" onClick={restart} disabled={submission === "starting"} className="rounded-xl border-2 border-primary/50 bg-card/60 px-2 py-3 text-sm font-bold hover:bg-card disabled:opacity-50 md:text-base">
+                    {AR.retry}
+                  </button>
+                </div>
+                <button type="button" onClick={toMenu} className="rounded-lg px-4 py-2 text-sm font-bold text-muted-foreground hover:bg-muted hover:text-foreground">
+                  {AR.menu}
+                </button>
+                {fullscreenMessage && <p role="alert" className="text-xs font-bold text-destructive">{fullscreenMessage}</p>}
+                <p className="hidden text-xs text-muted-foreground md:block">Esc للمتابعة</p>
+              </section>
+            </div>
+          )}
+
           {screen.kind === "menu" && welcomeOpen && (
             <div className="absolute inset-0 z-[80] flex items-center justify-center overflow-y-auto rounded-xl bg-[#080414]/85 p-2 backdrop-blur-md sm:p-4">
               <section
@@ -1443,7 +1574,34 @@ export function GameCanvas() {
           )}
         </div>
       </div>
-      {playing && !cinematic && (
+      {playing && !paused && (
+        <div dir="ltr" className="absolute left-1/2 top-[max(0.5rem,env(safe-area-inset-top))] z-[60] hidden -translate-x-1/2 flex-col items-center gap-1 [@media(pointer:coarse)]:flex">
+          <div className="flex gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              aria-label="إيقاف مؤقت"
+              title="إيقاف مؤقت"
+              onClick={() => pauseGame("manual")}
+              className="size-12 rounded-full border border-primary/40 bg-background/85 p-0 text-xl font-black text-foreground shadow-lg"
+            >
+              Ⅱ
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              aria-label={isFullscreen ? "إنهاء ملء الشاشة" : "ملء الشاشة"}
+              title={isFullscreen ? "إنهاء ملء الشاشة" : "ملء الشاشة"}
+              onClick={() => void toggleFullscreen()}
+              className="size-12 rounded-full border border-primary/40 bg-background/85 p-0 text-2xl font-black text-foreground shadow-lg"
+            >
+              ⛶
+            </Button>
+          </div>
+          {fullscreenMessage && <p role="alert" className="max-w-56 rounded-lg bg-background/95 px-2 py-1 text-center text-[10px] font-bold text-destructive">{fullscreenMessage}</p>}
+        </div>
+      )}
+      {playing && !cinematic && !paused && (
         <div dir="ltr" className="touch-controls absolute inset-0 z-50 hidden [@media(pointer:coarse)]:block">
           <div
             ref={joystickRef}
