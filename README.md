@@ -1,14 +1,14 @@
-# Hello World Display
+# Pixel Dream Race Rally
 
-كلمة مرحبا مع خلفية بيضاء
+Implement exactly the screenshot and nothing else
 
 This project was built with [Lovable](https://lovable.dev).
 
-**Live app**: https://bright-welcome-render.lovable.app
+**Live app**: https://pixel-dream-race-rally.lovable.app
 
 ## Build with Lovable
 
-Continue developing this project in the [Lovable editor](https://lovable.dev/projects/45dcfc68-e364-47ec-b308-698b9e93b36c).
+Continue developing this project in the [Lovable editor](https://lovable.dev/projects/bd762098-dbdc-4b2f-820c-6c4cccdce1f8).
 
 - **Ship faster**: describe what you want to build and Lovable handles the code.
 - **Stay in sync**: every change made in Lovable is committed straight to this repository.
