@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { Button } from "@/components/ui/button";
@@ -44,6 +44,9 @@ import { shouldPauseForFullscreenExit, shouldPauseForVisibility, type PauseReaso
 import { BOSS_SEEN_KEY, cinematicLine, createCinematic, advanceCinematic, recordGameplayStep, type BossCinematic, type CinematicKind } from "@/game/bossCinematic";
 import { EV_BOSS_HIT, EV_BOSS_HURT, EV_BOSS_DEFEAT } from "@/game/boss";
 import { SkinPreview } from "./SkinPreview";
+import { MobileControls } from "./MobileControls";
+import { TouchSettings } from "./TouchSettings";
+import { TouchInputs, DEFAULT_TOUCH, loadTouchSettings, saveTouchSettings, type TouchSettings as TouchPreferences } from "@/game/touchControls";
 import type { SegmentPayload } from "@/game/run";
 import { supabase } from "@/integrations/supabase/client";
 import { beginSpeedrun, cancelSpeedrun, submitSpeedrun } from "@/lib/runs.functions";
@@ -195,10 +198,9 @@ export function GameCanvas() {
   const gameRootRef = useRef<HTMLDivElement>(null);
   const areaRef = useRef<HTMLDivElement>(null);
   const keysRef = useRef(0);
-  const touchRef = useRef(0);
-  const joystickRef = useRef<HTMLDivElement>(null);
-  const joystickKnobRef = useRef<HTMLDivElement>(null);
-  const joystickPointerRef = useRef<number | null>(null);
+  const touchInputsRef = useRef(new TouchInputs());
+  const [touchSettings, setTouchSettings] = useState<TouchPreferences>({ ...DEFAULT_TOUCH });
+  const [touchSettingsOpen, setTouchSettingsOpen] = useState(false);
   const aimPointerRef = useRef({ x: 0, y: 0, active: false });
   const aimCursorRef = useRef<HTMLDivElement>(null);
   const mouseButtonsRef = useRef(0);
@@ -256,7 +258,7 @@ export function GameCanvas() {
     }
     cinematicRef.current = null;
     rendererRef.current.cinematic = null;
-    keysRef.current = 0; touchRef.current = 0; mouseButtonsRef.current = 0;
+    keysRef.current = 0; touchInputsRef.current.clear(); mouseButtonsRef.current = 0;
     setCinematic(null);
   };
   const beginCinematic = (kind: CinematicKind) => {
@@ -264,7 +266,7 @@ export function GameCanvas() {
     try { seen = localStorage.getItem(BOSS_SEEN_KEY) === "seen"; } catch { /* First encounter stays unskippable. */ }
     const scene = createCinematic(kind, skinById(skinRef.current).name, seen);
     cinematicRef.current = scene; rendererRef.current.cinematic = scene; setCinematic(scene);
-    keysRef.current = 0; touchRef.current = 0; mouseButtonsRef.current = 0;
+    keysRef.current = 0; touchInputsRef.current.clear(); mouseButtonsRef.current = 0;
   };
   const nextCinematicLine = () => {
     const scene = cinematicRef.current;
@@ -277,6 +279,7 @@ export function GameCanvas() {
     const s = loadAudioSettings();
     setSound(s);
     audio.setSettings(s);
+    setTouchSettings(loadTouchSettings());
     const savedControls = loadControlSettings();
     controlsRef.current = savedControls;
     setControls(savedControls);
@@ -313,6 +316,11 @@ export function GameCanvas() {
       audio.stopMusic();
     };
   }, []);
+
+  const changeTouchSettings = (settings: TouchPreferences) => {
+    setTouchSettings(settings);
+    saveTouchSettings(settings);
+  };
 
   const changeSound = (patch: Partial<AudioSettings>) => {
     const next = { ...sound, ...patch };
@@ -370,20 +378,15 @@ export function GameCanvas() {
     pauseReasonRef.current = reason;
     setPauseReason(reason);
     keysRef.current = 0;
-    touchRef.current = 0;
+    touchInputsRef.current.clear();
     mouseButtonsRef.current = 0;
-    joystickPointerRef.current = null;
-    if (joystickKnobRef.current) {
-      joystickKnobRef.current.style.left = "50%";
-      joystickKnobRef.current.style.top = "50%";
-    }
     videoRef.current?.pause();
   }, []);
 
   const resumeGame = useCallback(() => {
     if (!pausedRef.current || document.hidden) return;
     keysRef.current = 0;
-    touchRef.current = 0;
+    touchInputsRef.current.clear();
     mouseButtonsRef.current = 0;
     pausedRef.current = false;
     setPaused(false);
@@ -419,6 +422,7 @@ export function GameCanvas() {
     recRef.current = new InputRecorder();
     rendererRef.current = new Renderer(skinRef.current);
     keysRef.current = 0;
+    touchInputsRef.current.clear();
     runningRef.current = true;
     setHud({ frames: 0, deaths: 0, kills: 0, boost: 0, switchMask: 0 });
     setScreen({ kind: "play" });
@@ -782,7 +786,7 @@ export function GameCanvas() {
           if (s.finished) break;
           const gamepadInput = readGamepadInput(controlsRef.current);
           const mouseInput = readMouseInput(controlsRef.current, mouseButtonsRef.current);
-          let input = keysRef.current | touchRef.current | gamepadInput | mouseInput;
+          let input = keysRef.current | touchInputsRef.current.consume() | gamepadInput | mouseInput;
           // A controller's own direction wins; use mouse aim only for keyboard/mouse attacks.
           const keyboardMouseAttack = ((keysRef.current | mouseInput) & IN_ATTACK) !== 0;
           if (controlsRef.current.mouseAim && gamepadInput === 0 && keyboardMouseAttack) {
@@ -849,58 +853,6 @@ export function GameCanvas() {
     return () => cancelAnimationFrame(raf);
   }, []);
 
-  const touchBtn = (bit: number, glyph: string, ariaLabel: string, cls = "") => (
-    <Button
-      type="button"
-      aria-label={ariaLabel}
-      className={`touch-control-button flex size-full min-w-0 touch-none select-none items-center justify-center p-0 text-xl font-black text-white ${cls}`}
-      onPointerDown={(e) => {
-        e.preventDefault();
-        e.currentTarget.setPointerCapture(e.pointerId);
-        touchRef.current |= bit;
-      }}
-      onPointerUp={() => (touchRef.current &= ~bit)}
-      onPointerCancel={() => (touchRef.current &= ~bit)}
-      onLostPointerCapture={() => (touchRef.current &= ~bit)}
-    >
-      {glyph}
-    </Button>
-  );
-
-  const updateJoystick = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const radius = Math.max(1, Math.min(rect.width, rect.height) / 2 - 18);
-    const dx = (e.clientX - (rect.left + rect.width / 2)) / radius;
-    const dy = (e.clientY - (rect.top + rect.height / 2)) / radius;
-    const distance = Math.hypot(dx, dy);
-    const x = distance > 1 ? dx / distance : dx;
-    const y = distance > 1 ? dy / distance : dy;
-    let directions = 0;
-    if (distance > 0.22) {
-      if (x < -0.3) directions |= IN_LEFT;
-      if (x > 0.3) directions |= IN_RIGHT;
-      if (y < -0.3) directions |= IN_UP;
-      if (y > 0.3) directions |= IN_DOWN;
-    }
-    const directionMask = IN_LEFT | IN_RIGHT | IN_UP | IN_DOWN;
-    touchRef.current = (touchRef.current & ~directionMask) | directions;
-    if (joystickKnobRef.current) {
-      joystickKnobRef.current.style.left = `${50 + x * 29}%`;
-      joystickKnobRef.current.style.top = `${50 + y * 29}%`;
-    }
-  };
-
-  const releaseJoystick = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (joystickPointerRef.current !== e.pointerId) return;
-    joystickPointerRef.current = null;
-    touchRef.current &= ~(IN_LEFT | IN_RIGHT | IN_UP | IN_DOWN);
-    if (joystickKnobRef.current) {
-      joystickKnobRef.current.style.left = "50%";
-      joystickKnobRef.current.style.top = "50%";
-    }
-  };
-
   const bigBtn =
     "rounded-xl bg-primary px-8 py-3 text-2xl font-black text-primary-foreground hover:brightness-110";
   const ghostBtn =
@@ -908,7 +860,7 @@ export function GameCanvas() {
   const menuBtn =
     "rounded-xl border-2 border-primary/50 bg-card/80 px-2 py-2 text-sm font-bold hover:border-primary hover:bg-card md:py-3 md:text-lg";
   const panel =
-    "absolute inset-0 flex flex-col items-center justify-center gap-3 overflow-y-auto bg-background/85 p-3 text-center backdrop-blur-sm";
+    "game-panel absolute inset-0 flex flex-col items-center justify-center gap-3 overflow-y-auto bg-background/85 p-3 text-center backdrop-blur-sm";
   const playing = screen.kind === "play";
   const totalFrames = mode === "speedrun" ? doneFrames + (playing ? hud.frames : 0) : hud.frames;
   const totalDeaths = (mode === "speedrun" ? doneDeaths : 0) + (playing ? hud.deaths : 0);
@@ -921,8 +873,8 @@ export function GameCanvas() {
   statsRef.current = { baseFrames: doneFrames, baseDeaths: doneDeaths, levelLabel };
 
   return (
-    <div ref={gameRootRef} className="relative h-full w-full min-h-0 overflow-hidden bg-background">
-      <div ref={areaRef} className="absolute inset-0">
+    <div ref={gameRootRef} className="game-root relative h-full w-full min-h-0 overflow-hidden bg-background" data-playing={playing && !cinematic} onContextMenu={e => { if (playing) e.preventDefault(); }}>
+      <div ref={areaRef} className="game-area absolute inset-0">
         <div
           className="relative h-full w-full overflow-hidden bg-background"
         >
@@ -1134,6 +1086,9 @@ export function GameCanvas() {
                     />
                   </label>
                 ))}
+              </div>
+              <div className="w-full max-w-md border-y border-primary/30 py-3">
+                <TouchSettings settings={touchSettings} onChange={changeTouchSettings} />
               </div>
               <section className="w-full max-w-2xl rounded-xl border-2 border-primary/40 bg-card/90 p-2 text-start md:p-3">
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -1432,7 +1387,7 @@ export function GameCanvas() {
                 <span className="ml-1 text-emerald-300">+{hud.boost * 4}%</span>
               </div>
               <div
-                className="pointer-events-none absolute inset-x-0 bottom-20 flex justify-center md:bottom-3 [@media(pointer:coarse)]:bottom-20"
+                className="game-level-label pointer-events-none absolute inset-x-0 bottom-3 flex justify-center"
                 data-testid="hud-level"
               >
                 <span className="rounded-lg bg-background/70 px-2 py-0.5 text-xs font-bold text-muted-foreground md:text-sm">
@@ -1453,7 +1408,7 @@ export function GameCanvas() {
           )}
 
           {playing && paused && (
-            <div className="absolute inset-0 z-[70] flex flex-col items-center justify-center gap-3 overflow-y-auto bg-background/90 p-4 text-center backdrop-blur-sm">
+            <div className="game-pause absolute inset-0 z-[70] flex flex-col items-center justify-center gap-3 overflow-y-auto bg-background/90 p-3 text-center backdrop-blur-sm">
               <section role="dialog" aria-modal="true" aria-labelledby="pause-title" className="flex w-full max-w-md flex-col items-center gap-3 rounded-2xl border-2 border-primary/50 bg-card/95 p-5 shadow-2xl">
                 <h2 id="pause-title" className="text-3xl font-black text-primary">⏸ {AR.pause}</h2>
                 <p className="text-sm font-bold text-muted-foreground">
@@ -1474,6 +1429,8 @@ export function GameCanvas() {
                     {AR.retry}
                   </button>
                 </div>
+                <Button variant="outline" className="w-full min-h-11" aria-expanded={touchSettingsOpen} onClick={() => setTouchSettingsOpen(open => !open)}>تحكم الجوال</Button>
+                {touchSettingsOpen && <TouchSettings settings={touchSettings} onChange={changeTouchSettings} />}
                 <button type="button" onClick={toMenu} className="rounded-lg px-4 py-2 text-sm font-bold text-muted-foreground hover:bg-muted hover:text-foreground">
                   {AR.menu}
                 </button>
@@ -1575,7 +1532,7 @@ export function GameCanvas() {
         </div>
       </div>
       {playing && !paused && (
-        <div dir="ltr" className="absolute left-1/2 top-[max(0.5rem,env(safe-area-inset-top))] z-[60] hidden -translate-x-1/2 flex-col items-center gap-1 [@media(pointer:coarse)]:flex">
+        <div dir="ltr" className="mobile-game-toolbar absolute left-1/2 z-[60] hidden -translate-x-1/2 flex-col items-center gap-1 [@media(pointer:coarse)]:flex">
           <div className="flex gap-2">
             <Button
               type="button"
@@ -1602,38 +1559,7 @@ export function GameCanvas() {
         </div>
       )}
       {playing && !cinematic && !paused && (
-        <div dir="ltr" className="touch-controls absolute inset-0 z-50 hidden [@media(pointer:coarse)]:block">
-          <div
-            ref={joystickRef}
-            role="group"
-            aria-label="Movement joystick"
-            className="touch-joystick pointer-events-auto absolute bottom-[max(1rem,env(safe-area-inset-bottom))] left-3 grid touch-none place-items-center sm:left-5"
-            onPointerDown={(e) => {
-              if (joystickPointerRef.current !== null) return;
-              e.preventDefault();
-              joystickPointerRef.current = e.pointerId;
-              e.currentTarget.setPointerCapture(e.pointerId);
-              updateJoystick(e);
-            }}
-            onPointerMove={(e) => {
-              if (joystickPointerRef.current === e.pointerId) updateJoystick(e);
-            }}
-            onPointerUp={releaseJoystick}
-            onPointerCancel={releaseJoystick}
-            onLostPointerCapture={releaseJoystick}
-          >
-            <span className="touch-joystick__axis touch-joystick__axis--horizontal" />
-            <span className="touch-joystick__axis touch-joystick__axis--vertical" />
-            <div ref={joystickKnobRef} className="touch-joystick__knob" />
-          </div>
-
-          <div className="touch-control-actions pointer-events-none absolute bottom-[max(1rem,env(safe-area-inset-bottom))] right-3 grid size-[clamp(7.5rem,30vw,10rem)] grid-cols-2 grid-rows-2 gap-2 sm:right-5">
-            {touchBtn(IN_ATTACK, "✦", "Attack", "touch-control-button--attack")}
-            <span />
-            {touchBtn(IN_DASH, "⚡", "Dash", "touch-control-button--dash")}
-            {touchBtn(IN_JUMP, "↑", "Jump", "touch-control-button--jump")}
-          </div>
-        </div>
+        <MobileControls settings={touchSettings} inputs={touchInputsRef.current} />
       )}
     </div>
   );

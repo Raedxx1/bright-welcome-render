@@ -182,92 +182,140 @@
   animation: game-aim-spin 2.4s linear infinite;
 }
 
+/* Browser-only thumb controls use theme roles; no replay or movement rules live here. */
+:root {
+  --touch-surface: color-mix(in oklch, var(--background) 85%, transparent);
+  --touch-outline: color-mix(in oklch, var(--foreground) 50%, transparent);
+  --touch-shadow: 0 3px 12px color-mix(in oklch, var(--background) 65%, transparent);
+  --touch-jump: var(--accent);
+  --touch-attack: var(--primary);
+  --touch-dash: var(--foreground);
+}
+.game-root[data-playing="true"] { touch-action: none; overscroll-behavior: none; }
+.game-root canvas { image-rendering: pixelated; }
 .touch-controls {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 50;
   pointer-events: none;
   touch-action: none;
   -webkit-user-select: none;
   user-select: none;
+  -webkit-touch-callout: none;
+  --touch-button: calc(60px * var(--touch-scale));
+  --touch-stick: calc(112px * var(--touch-scale));
 }
-
-.touch-joystick {
-  width: clamp(6.5rem, 25vw, 8.25rem);
-  aspect-ratio: 1;
-  overflow: hidden;
-  border: 1px solid oklch(0.92 0.025 285 / 48%);
-  border-radius: 9999px;
-  background: radial-gradient(circle, oklch(0.54 0.13 285 / 15%) 0%, oklch(0.2 0.035 285 / 27%) 72%);
-  box-shadow: inset 0 0 20px oklch(0.9 0.06 285 / 9%), 0 5px 20px oklch(0.08 0.025 285 / 22%);
-  backdrop-filter: blur(3px);
-}
-
-.touch-joystick__axis {
+.touch-movement-zone {
   position: absolute;
-  display: block;
-  border-radius: 9999px;
-  background: oklch(0.92 0.025 285 / 26%);
+  left: max(12px, env(safe-area-inset-left));
+  bottom: max(10px, env(safe-area-inset-bottom));
+  width: 164px;
+  height: 148px;
+  pointer-events: auto;
+  touch-action: none;
+}
+.touch-joystick {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: var(--touch-stick);
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+  border: 2px solid var(--touch-outline);
+  border-radius: 50%;
+  background: var(--touch-surface);
+  box-shadow: var(--touch-shadow);
+  opacity: var(--touch-opacity);
   pointer-events: none;
 }
-
-.touch-joystick__axis--horizontal {
-  width: 58%;
-  height: 1px;
-}
-
-.touch-joystick__axis--vertical {
-  width: 1px;
-  height: 58%;
-}
-
+.touch-joystick[data-active="true"] { border-color: var(--accent); opacity: 1; }
+.touch-joystick__axis { position: absolute; display: block; background: var(--touch-outline); pointer-events: none; }
+.touch-joystick__axis--horizontal { width: 64%; height: 1px; left: 18%; top: 50%; }
+.touch-joystick__axis--vertical { width: 1px; height: 64%; left: 50%; top: 18%; }
 .touch-joystick__knob {
   position: absolute;
   left: 50%;
   top: 50%;
   width: 40%;
   aspect-ratio: 1;
-  border: 1px solid oklch(0.95 0.035 285 / 74%);
-  border-radius: 9999px;
-  background: radial-gradient(circle at 35% 30%, oklch(0.72 0.14 285 / 43%), oklch(0.42 0.11 285 / 35%));
-  box-shadow: 0 2px 12px oklch(0.1 0.03 285 / 34%), inset 0 1px 5px oklch(0.98 0.02 285 / 25%);
+  border: 2px solid var(--touch-outline);
+  border-radius: 50%;
+  background: var(--secondary);
+  box-shadow: var(--touch-shadow);
   transform: translate(-50%, -50%);
-  transition: left 35ms linear, top 35ms linear;
   pointer-events: none;
 }
-
-.touch-control-actions > button {
-  pointer-events: auto !important;
+.touch-control-actions {
+  position: absolute;
+  right: max(12px, env(safe-area-inset-right));
+  bottom: max(12px, env(safe-area-inset-bottom));
+  width: calc(var(--touch-button) * 2 + 16px);
+  height: calc(var(--touch-button) * 2 + 12px);
 }
-
 .touch-control-button {
-  border: 1px solid oklch(0.94 0.025 285 / 48%) !important;
-  border-radius: 9999px !important;
-  background: oklch(0.13 0.025 285 / 25%) !important;
-  color: oklch(0.98 0.015 285) !important;
-  box-shadow: 0 3px 12px oklch(0.08 0.02 285 / 28%), inset 0 1px 5px oklch(0.95 0.025 285 / 13%);
-  backdrop-filter: blur(3px);
+  position: absolute;
+  width: var(--touch-button) !important;
+  height: var(--touch-button) !important;
+  min-width: 48px;
+  padding: 0 !important;
+  gap: 0 !important;
+  flex-direction: column;
+  border: 2px solid var(--touch-action-color) !important;
+  border-radius: 50% !important;
+  background: var(--touch-surface) !important;
+  color: var(--touch-action-color) !important;
+  box-shadow: var(--touch-shadow);
+  opacity: var(--touch-opacity);
+  pointer-events: auto;
+  touch-action: none;
   -webkit-tap-highlight-color: transparent;
-  transition: transform 90ms ease, background-color 90ms ease, border-color 90ms ease;
+  transition: transform 80ms ease, opacity 80ms ease;
 }
-
-.touch-control-button:active {
-  transform: scale(0.92);
-  border-color: oklch(0.94 0.06 285 / 78%) !important;
-  background: oklch(0.62 0.15 285 / 38%) !important;
+.touch-control-button svg { width: 24px !important; height: 24px !important; }
+.touch-control-button span { font-size: 10px; line-height: 1.5; font-weight: 800; }
+.touch-control-button[data-active="true"] {
+  transform: scale(.94);
+  opacity: 1;
+  background: color-mix(in oklch, var(--touch-action-color) 25%, var(--background)) !important;
 }
-
-.touch-control-button--jump {
-  border-color: oklch(0.87 0.14 165 / 55%) !important;
-  background: oklch(0.34 0.08 165 / 30%) !important;
-  font-size: 1.75rem !important;
+.touch-control-button--attack { --touch-action-color: var(--touch-attack); top: 0; left: 0; }
+.touch-control-button--dash { --touch-action-color: var(--touch-dash); bottom: 0; left: 0; }
+.touch-control-button--jump { --touch-action-color: var(--touch-jump); right: 0; bottom: 8px; width: calc(var(--touch-button) * 1.12) !important; height: calc(var(--touch-button) * 1.12) !important; }
+.touch-controls[data-left-handed="true"] .touch-movement-zone { left: auto; right: max(12px, env(safe-area-inset-right)); }
+.touch-controls[data-left-handed="true"] .touch-control-actions { right: auto; left: max(12px, env(safe-area-inset-left)); }
+.mobile-game-toolbar { top: max(44px, env(safe-area-inset-top)); }
+.game-panel, .game-pause { overscroll-behavior: contain; }
+.game-panel > *, .game-pause > * { flex-shrink: 0; }
+.game-panel, .game-pause { justify-content: safe center; }
+@media (pointer: coarse) {
+  .touch-controls { display: block; }
+  .game-panel { padding-top: max(12px, env(safe-area-inset-top)); padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  .game-level-label { bottom: 6px; }
 }
-
-.touch-control-button--attack {
-  border-color: oklch(0.85 0.16 35 / 54%) !important;
-  background: oklch(0.34 0.1 35 / 29%) !important;
+@media (pointer: coarse) and (orientation: portrait) {
+  .game-root { --touch-deck: calc(178px + env(safe-area-inset-bottom)); }
+  .game-root[data-playing="true"] .game-area { bottom: var(--touch-deck); }
+  .game-root[data-playing="true"]::after {
+    content: "";
+    position: absolute;
+    bottom: 0;
+    width: 100%;
+    height: var(--touch-deck);
+    background: var(--background);
+    border-top: 1px solid var(--border);
+    pointer-events: none;
+  }
+  .touch-movement-zone { width: calc(50% - 20px); }
+  .touch-control-actions { bottom: max(20px, env(safe-area-inset-bottom)); }
 }
-
-.touch-control-button--dash {
-  border-color: oklch(0.85 0.14 285 / 48%) !important;
+@media (pointer: coarse) and (orientation: landscape) {
+  .touch-movement-zone { width: 180px; }
+  .mobile-game-toolbar { top: 38px; }
+  .mobile-game-toolbar button { width: 44px; height: 44px; }
+  .game-panel { gap: 8px; }
 }
+@media (prefers-reduced-motion: reduce) { .touch-control-button { transition: none; } }
 
 @keyframes game-aim-pulse {
   0%,

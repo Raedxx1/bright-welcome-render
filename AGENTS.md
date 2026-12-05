@@ -30,6 +30,7 @@ use the editor.
 <!-- LOVABLE:END -->
 
 ## Game architecture
+- MobileControls owns pointer IDs; TouchInputs feeds fixed-step bits only. Keep touch preferences local and out of replays to preserve verification.
 - Render an edge-to-edge, aspect-aware viewport at display density with unsmoothed sprites; adapt camera, aim and video fitting without changing replay rules.
 - Use CAMPAIGN_LEVELS for play and verification: the boss is a separate replay after world two. boss.ts owns combat/hash state; cinematics and rendering are untimed. Pause recording and simulation together during scenes.
 - Cinematic dialogue uses an explicit line index advanced by click or fresh confirm presses; elapsed time animates visuals only, preventing reading speed from changing the replay clock.
