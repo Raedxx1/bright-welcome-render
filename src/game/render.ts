@@ -21,6 +21,10 @@ import {
   EV_SLIDE,
   EV_SPRING,
   EV_WALLJUMP,
+  EV_SHIELD_ABSORB,
+  EV_CARD_PICK,
+  EV_FALL_SAVE,
+  EV_EARTHQUAKE,
   PH,
   PW,
   SUB,
@@ -36,8 +40,31 @@ import { ENEMY_PALETTE } from "./enemyArt";
 import { drawStage } from "./stageRender";
 import { StageAnimation } from "./stageAnimation";
 import { drawBossArena, drawBossCinematic, drawBossHud } from "./bossRender";
+import { darkPrisonerMood, drawDarkArena, drawDarkCinematic, drawDarkHud } from "./darkRender";
+import { drawAirBattle, drawSolatriCinematic } from "./airRender";
 import type { BossCinematic } from "./bossCinematic";
 import { EV_BOSS_HIT, EV_BOSS_HURT, EV_BOSS_DEFEAT } from "./boss";
+import { EV_DARK_FLOOR } from "./dark";
+import { CARD_DEFS, cardStats } from "./cards";
+import { cameraEase, cameraLookahead, decayCameraShake } from "./camera";
+
+const rarityColors = new Map<string, string>();
+function rarityColor(rarity: string): string {
+  const prior = rarityColors.get(rarity);
+  if (prior) return prior;
+  const color = getComputedStyle(document.documentElement).getPropertyValue(`--rarity-${rarity}`).trim() || "#ffe066";
+  rarityColors.set(rarity, color);
+  return color;
+}
+function loadoutColor(s: SimState): string {
+  let rarity = "common";
+  for (const [index, card] of CARD_DEFS.entries()) if ((s.loadout[index] ?? 0) > 0) {
+    if (card.rarity === "legendary") return rarityColor("legendary");
+    if (card.rarity === "epic") rarity = "epic";
+    else if (card.rarity === "rare" && rarity === "common") rarity = "rare";
+  }
+  return rarityColor(rarity);
+}
 
 export const VIEW_W = 480;
 export const VIEW_H = 270;
@@ -459,6 +486,9 @@ export class Renderer {
   rings: Ring[] = [];
   camX = 0;
   camY = 0;
+  lookX = 0;
+  cameraReady = false;
+  cameraComfort = true;
   shake = 0;
   flash = 0;
   t = 0;
@@ -471,6 +501,7 @@ export class Renderer {
   animation = new PlayerAnimation();
   stageAnimation = new StageAnimation();
   reducedMotion = false;
+  sceneryFrame = 0;
   stars: { x: number; y: number; s: number; p: number }[] = [];
   embers: { x: number; y: number; v: number; p: number }[] = [];
   assets: {
@@ -530,6 +561,18 @@ export class Renderer {
     const fy = p.y / SUB + PH;
     const fx = this.skin.fx;
     const dust = fx.dust;
+    const stats = cardStats(s.loadout);
+    if (s.dark && s.events & EV_BOSS_HIT) {
+      this.burst(s.dark.x / SUB, s.dark.y / SUB - 14, 8, ["#c58cff", "#ffffff"], 2.2, 2, .04, true);
+    }
+    if (s.dark && s.dark.phase >= 1) {
+      // The prisoners watch the fight: they cheer a hit on him and worry when the hero is hurt.
+      if (s.events & EV_BOSS_HURT) darkPrisonerMood("worried", 900);
+      else if (s.events & EV_BOSS_HIT) darkPrisonerMood("cheer", 500);
+      if (s.events & EV_BOSS_HURT) this.shake = Math.max(this.shake, this.reducedMotion ? 0 : 3);
+    }
+    if (s.pendingTransition >= 0) { darkPrisonerMood("shake", 1500); this.shake = Math.max(this.shake, this.reducedMotion ? 0 : 6); }
+    if (s.dark && s.events & EV_DARK_FLOOR) { this.shake = Math.max(this.shake, this.reducedMotion ? 0 : 5); this.burst(s.dark.x / SUB, s.dark.y / SUB, 24, ["#6b6480", "#3a3550"], 2.5, 3, .12, false); }
     if (s.boss && s.events & EV_BOSS_HIT) {
       this.burst(s.boss.x / SUB, s.boss.y / SUB + 30, 12, [fx.accent, ENEMY_PALETTE.shine], 2.5, 2, .04, true);
       if (!reducedMotion) this.shake = 3;
@@ -537,6 +580,23 @@ export class Renderer {
     if (s.events & EV_BOSS_HURT) this.burst(cx, fy - 9, 15, [ENEMY_PALETTE.redHi, ENEMY_PALETTE.shine], 2, 2, .06);
     if (s.boss && s.events & EV_BOSS_DEFEAT) {
       this.burst(s.boss.x / SUB, s.boss.y / SUB + 30, 70, [ENEMY_PALETTE.amber, ENEMY_PALETTE.teal, ENEMY_PALETTE.shine], 4, 2, .04, true);
+    }
+    if (s.events & EV_SHIELD_ABSORB) {
+      this.burst(cx, fy - 9, reducedMotion ? 8 : 22, [rarityColor("rare"), "#9ee8ff", "#ffffff"], 2.4, 2, 0, true);
+      this.rings.push({ x: cx, y: fy - 9, r: 5, max: 24, color: rarityColor("rare") });
+    }
+    if (s.events & EV_CARD_PICK) {
+      this.burst(cx, fy - 9, reducedMotion ? 8 : 30, [loadoutColor(s), "#ffffff"], 3.2, 2, -0.02, true);
+      this.rings.push({ x: cx, y: fy - 9, r: 3, max: 32, color: loadoutColor(s) });
+    }
+    if (s.events & EV_FALL_SAVE) {
+      this.burst(cx, fy, reducedMotion ? 8 : 26, [rarityColor("rare"), "#ffffff"], 2.6, 2, -0.05, true);
+      this.rings.push({ x: cx, y: fy, r: 3, max: 30, color: rarityColor("rare") });
+    }
+    if (s.events & EV_EARTHQUAKE) {
+      this.burst(s.combatX, s.combatY, reducedMotion ? 12 : 42, [rarityColor("legendary"), fx.accent, "#ffffff"], 4, 3, 0.08, true);
+      this.rings.push({ x: s.combatX, y: s.combatY, r: 4, max: 64, color: rarityColor("legendary") });
+      if (!reducedMotion) { this.shake = 7; this.flash = 0.25; }
     }
     if (s.events & EV_SWITCH) {
       this.burst(cx, fy - 9, 16, [ENEMY_PALETTE.teal, ENEMY_PALETTE.shine, ENEMY_PALETTE.amber], 1.8, 1, 0.02, true);
@@ -584,11 +644,11 @@ export class Renderer {
     }
     if (s.events & EV_SLIDE) this.burst(cx, fy, 8, dust, 1.4, 2, 0.04);
     if (s.events & EV_DASH) {
-      this.burst(cx, fy - 9, 14, fx.dash, 2.2, 2, 0, true);
-      this.rings.push({ x: cx, y: fy - 9, r: 4, max: 22, color: fx.dash[0] ?? "#ffb347" });
+      const dashColors = stats.electricDash ? [rarityColor("epic"), rarityColor("rare"), "#ffffff"] : fx.dash;
+      this.burst(cx, fy - 9, 14, dashColors, 2.2, 2, 0, true);
+      this.rings.push({ x: cx, y: fy - 9, r: 4, max: 22, color: dashColors[0] ?? "#ffb347" });
       this.sx = 1.35;
       this.sy = 0.75;
-      if (!reducedMotion) this.shake = 3;
     }
     if (s.events & EV_BOMB) {
       this.burst(cx, fy, 34, fx.boom, 4, 3, 0.06, true);
@@ -596,10 +656,7 @@ export class Renderer {
       this.rings.push({ x: cx, y: fy, r: 4, max: 48, color: fx.boom[1] ?? "#ffe066" });
       this.sx = 0.7;
       this.sy = 1.35;
-      if (!reducedMotion) {
-        this.shake = 8;
-        this.flash = 0.5;
-      }
+      if (!reducedMotion) this.flash = 0.5;
     }
     if (s.events & EV_SPRING) {
       this.springAnim = 12;
@@ -625,9 +682,19 @@ export class Renderer {
     }
   }
 
-  draw(ctx: CanvasRenderingContext2D, level: Level, s: SimState) {
+  draw(ctx: CanvasRenderingContext2D, level: Level, s: SimState, elapsedMs = 1000 / 60) {
     const VIEW_W = this.viewWidth;
     const VIEW_H = this.viewHeight;
+    if (level.aerial && s.air) {
+      this.t += 1;
+      this.sceneryFrame += Math.max(0, elapsedMs) * 60 / 1000;
+      if (this.cinematic) {
+        drawSolatriCinematic(ctx, this.cinematic, this.skin.id, this.reducedMotion, VIEW_W, VIEW_H, this.sceneryFrame);
+      } else {
+        drawAirBattle(ctx, s, s.air, this.skin.id, VIEW_W, VIEW_H, this.reducedMotion, this.sceneryFrame);
+      }
+      return;
+    }
     if (!this.assets) this.init();
     const A0 = this.assets;
     if (!A0) return;
@@ -647,6 +714,11 @@ export class Renderer {
     const skin = this.skin;
     const isDream = !skin.paint;
     const pose = this.animation.sample(s);
+    const stats = cardStats(s.loadout);
+    const cardGlow = loadoutColor(s);
+    if (!this.reducedMotion && s.loadout.some(count => count > 0) && s.deadTimer === 0 && t % 10 === 0 && this.particles.length < 180) {
+      this.particles.push({ x: px + PW / 2, y: py + 8, vx: (Math.random() - .5) * .8, vy: -.35, life: 18, max: 18, color: cardGlow, size: 1, grav: -.01, glow: true });
+    }
     if (p.dashTimer > 0 && t % 2 === 0) this.trail.push({ x: px, y: py, life: 12, facing: p.facing, pose });
     if (s.deadTimer === 0 && t % 4 === 0 && pose.st === "wallslide") {
       this.burst(px + PW / 2 + p.wallDir * 7, py + 9, 2, skin.fx.dust, 0.6, 1, 0.08);
@@ -680,22 +752,35 @@ export class Renderer {
     // running dust
     if (p.onGround && Math.abs(p.vx) > 400 && t % 6 === 0) this.burst(px + PW / 2, py + PH, 1, ["#e3b878"], 0.6, 2, -0.01);
 
-    // camera
-    const inBossArena = level.boss && s.boss && s.boss.phase !== "dormant";
-    const targetX = inBossArena && level.boss ? (level.boss.left + level.boss.right) / 2 - VIEW_W / 2 : px + PW / 2 - VIEW_W / 2 + p.facing * 36;
-    const targetY = inBossArena && level.boss ? level.boss.floor - VIEW_H + 30 : py - VIEW_H / 2 + 10;
-    this.camX += (targetX - this.camX) * 0.1;
-    this.camY += (targetY - this.camY) * 0.1;
+    // Camera: a small, separately eased look-ahead prevents sharp swings on direction changes.
+    const calmCamera = this.reducedMotion || this.cameraComfort;
+    const desiredLookX = cameraLookahead(p.facing, calmCamera);
+    const lookEase = cameraEase(elapsedMs, calmCamera ? 0.055 : 0.075);
+    if (!this.cameraReady) this.lookX = desiredLookX;
+    else this.lookX += (desiredLookX - this.lookX) * lookEase;
+    const fightArena = level.boss && s.boss && s.boss.phase !== "dormant" ? level.boss : level.finale && s.dark ? level.finale : null;
+    const targetX = fightArena ? (fightArena.left + fightArena.right) / 2 - VIEW_W / 2 : px + PW / 2 - VIEW_W / 2 + this.lookX;
+    const targetY = fightArena ? fightArena.floor - VIEW_H + (fightArena === level.finale ? 46 : 30) : py - VIEW_H / 2 + 10;
+    if (!this.cameraReady) {
+      this.camX = targetX;
+      this.camY = targetY;
+      this.cameraReady = true;
+    } else {
+      const followEase = cameraEase(elapsedMs, calmCamera ? 0.06 : 0.085);
+      this.camX += (targetX - this.camX) * followEase;
+      this.camY += (targetY - this.camY) * followEase;
+    }
     this.camX = Math.max(Math.min(0, (level.width * TILE - VIEW_W) / 2), Math.min(level.width * TILE - VIEW_W, this.camX));
     // Tall screens keep the route above the overlaid touch controls, not at the bottom edge.
     this.camY = Math.max(Math.min(-40, level.height * TILE - VIEW_H * 0.7), Math.min(level.height * TILE - VIEW_H + 14, this.camY));
     let sx = 0;
     let sy = 0;
-    if (this.shake > 0) {
-      sx = (Math.random() - 0.5) * this.shake;
-      sy = (Math.random() - 0.5) * this.shake;
-      this.shake *= 0.85;
-      if (this.shake < 0.3) this.shake = 0;
+    if (calmCamera) this.shake = 0;
+    if (this.shake > 0 && elapsedMs > 0 && !calmCamera) {
+      const impactShake = this.shake * 0.35;
+      sx = (Math.random() - 0.5) * impactShake;
+      sy = (Math.random() - 0.5) * impactShake;
+      this.shake = decayCameraShake(this.shake, elapsedMs);
     }
     const cx = Math.round(this.camX + sx);
     const cy = Math.round(this.camY + sy);
@@ -830,6 +915,21 @@ export class Renderer {
           const pulse = 0.15 + 0.1 * Math.sin(t / 10 + tx);
           ctx.fillStyle = `rgba(255,61,90,${pulse})`;
           ctx.fillRect(x, y + 4, TILE, TILE - 4);
+        } else if (c === "L") {
+          const surface = y + TILE / 2;
+          ctx.fillStyle = "#7a1a35";
+          ctx.fillRect(x, surface, TILE, TILE / 2);
+          ctx.fillStyle = "#ff5a26";
+          ctx.fillRect(x, surface + 2, TILE, TILE / 2 - 2);
+          ctx.fillStyle = "#ffb347";
+          const wave = Math.round(Math.sin(t / 5 + tx) * 2);
+          ctx.fillRect(x, surface + wave, TILE, 2);
+          ctx.fillStyle = "#ffe066";
+          ctx.fillRect(x + ((t + tx * 3) % 12), surface - 2 - ((t + tx) % 4), 2, 2);
+          ctx.globalAlpha = 0.25;
+          ctx.fillStyle = "#ff5a26";
+          ctx.fillRect(x - 1, surface - 4, TILE + 2, 4);
+          ctx.globalAlpha = 1;
         } else if (c === "S") {
           const comp = this.springAnim > 0 && Math.abs(px + PW / 2 - (x + 8)) < 20 ? Math.max(0, this.springAnim - 6) : 0;
           const ext = this.springAnim > 0 ? Math.min(6, this.springAnim) : 0;
@@ -887,7 +987,8 @@ export class Renderer {
 
     this.stageAnimation.sample(level, s.frame, s.switchMask, s.combatMask);
     drawStage(ctx, level, s.frame, s.switchMask, px + PW / 2, py + PH / 2, cx, this.stageAnimation, this.reducedMotion, s.combatMask, (level.mechanics?.gates ?? []).filter(g => g.arenaId !== undefined).map(g => s.enemies.filter(e => e.arenaId === g.arenaId && e.state !== "dead").length), s.zipline, VIEW_W);
-    if (level.boss && s.boss) drawBossArena(ctx, level.boss, s.boss, this.reducedMotion ? s.frame : t);
+    if (level.finale && s.dark) drawDarkArena(ctx, level.finale, s.dark, this.reducedMotion ? s.frame : t, this.reducedMotion, A.dream);
+    if (level.boss && s.boss) drawBossArena(ctx, level.boss, s.boss, this.reducedMotion ? s.frame : t, this.reducedMotion);
 
     // Enemies and their shots are part of the deterministic simulation.
     for (const enemy of s.enemies) drawEnemy(ctx, enemy, t);
@@ -923,6 +1024,8 @@ export class Renderer {
     this.trail = this.trail.filter((tr) => tr.life > 0);
 
     // squash & stretch easing
+    ctx.save();
+    if (s.invuln > 0 && t % 6 < 3) ctx.globalAlpha = .35;
     this.sx += (1 - this.sx) * 0.2;
     this.sy += (1 - this.sy) * 0.2;
     const targetTilt = pose.st === "slide" || pose.st === "wallslide" ? 0 : pose.st === "walljump" ? -p.facing * 0.16 : p.dashTimer > 0 ? p.facing * 0.25 : p.onGround ? 0 : Math.max(-0.2, Math.min(0.2, p.vx / 4000));
@@ -938,7 +1041,6 @@ export class Renderer {
       ctx.fill();
       if (sprite) {
         drawSprite(ctx, sprite, px, py, pose.st === "wallslide" ? p.wallDir : p.facing, this.sx, this.sy * crouchK, this.tilt);
-        if (p.attackTimer > 0) drawAttack(ctx, p.x / SUB, p.y / SUB, p.attackDirX, p.attackDirY, p.attackTimer, skin.fx.accent);
         // Double-jump indicator: bright while available, grey once spent.
         const sparkX = px + PW / 2;
         const top = pose.st === "slide" ? 11 : pose.st === "crouch" ? 17 : sprite.height - 2;
@@ -975,7 +1077,6 @@ export class Renderer {
       ctx.fillRect(Math.round(px + PW / 2 - 6 + step), Math.round(footY + 1), 5, 1);
       ctx.fillRect(Math.round(px + PW / 2 + 1 - step), Math.round(footY + 1), 5, 1);
       drawSprite(ctx, A.dream, px, py - bob, p.facing, this.sx, this.sy * crouchY, this.tilt);
-      if (p.attackTimer > 0) drawAttack(ctx, px, py - bob, p.attackDirX, p.attackDirY, p.attackTimer, skin.fx.accent);
       // fuse
       const fx = px + PW / 2 - p.facing * 4;
       const fyy = py + PH - 2 - (S - 2) * this.sy * crouchY - bob;
@@ -1006,7 +1107,28 @@ export class Renderer {
       ctx.restore();
     }
 
-    drawPlayerCombat(ctx, s, this.reducedMotion);
+    ctx.restore();
+    // Shield pips follow the character and blink independently of combat state.
+    for (let i = 0; i < s.shields; i++) {
+      const x = Math.round(px + PW / 2 + (i - (s.shields - 1) / 2) * 7);
+      const y = Math.round(py - 8 - (p.crouched ? 5 : 0));
+      ctx.fillStyle = rarityColor("rare");
+      ctx.beginPath(); ctx.moveTo(x, y - 3); ctx.lineTo(x + 3, y); ctx.lineTo(x, y + 4); ctx.lineTo(x - 3, y); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "#d5fff1"; ctx.fillRect(x - 1, y - 1, 2, 2);
+    }
+    if (stats.electricDash && p.dashTimer > 0) {
+      ctx.strokeStyle = rarityColor("epic"); ctx.lineWidth = 2;
+      ctx.strokeRect(Math.round(px) - 3, Math.round(py) - 3, PW + 6, PH + 6);
+    }
+    if (s.quakeArmed) {
+      ctx.fillStyle = rarityColor("legendary");
+      ctx.fillRect(Math.round(px + PW / 2) - 2, Math.round(py + PH + 3), 4, 4);
+    }
+    if (stats.bossBarrier) {
+      ctx.strokeStyle = rarityColor("legendary"); ctx.globalAlpha = .35 + Math.sin(t / 12) * .12;
+      ctx.beginPath(); ctx.arc(px + PW / 2, py + 9, 13, 0, Math.PI * 2); ctx.stroke(); ctx.globalAlpha = 1;
+    }
+    drawPlayerCombat(ctx, s, this.reducedMotion, skin.id);
 
     // rings
     for (const r of this.rings) {
@@ -1064,6 +1186,8 @@ export class Renderer {
       ctx.save(); ctx.translate((VIEW_W - 480) / 2, 0);
       drawBossHud(ctx, s.boss); ctx.restore();
     }
+    if (s.dark && !this.cinematic) drawDarkHud(ctx, s.dark, t, VIEW_W);
+    if (this.cinematic && s.dark) drawDarkCinematic(ctx, this.cinematic, s.dark, A.dream, this.reducedMotion, VIEW_W, VIEW_H);
     if (this.cinematic && s.boss) drawBossCinematic(ctx, this.cinematic, s.boss, this.skin.id, A.dream, this.reducedMotion, VIEW_W, VIEW_H);
     if (this.flash > 0) {
       ctx.fillStyle = `rgba(255,240,200,${this.flash})`;
@@ -1165,42 +1289,6 @@ function drawEnemyShot(ctx: CanvasRenderingContext2D, shot: EnemyShot, t: number
   ctx.fillRect(Math.round(x - (pulse ? 3 : 2)), Math.round(y - (pulse ? 2 : 3)), pulse ? 6 : 4, pulse ? 4 : 6);
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(Math.round(x - 1), Math.round(y - 1), 2, 2);
-  ctx.restore();
-}
-
-function drawAttack(ctx: CanvasRenderingContext2D, x: number, y: number, dirX: number, dirY: number, frame: number, accent: string) {
-  const radius = 14 + Math.min(21, frame * 2.6);
-  const cx = Math.round(x + PW / 2);
-  const cy = Math.round(y + PH / 2);
-  const alpha = Math.max(0.25, 1 - Math.max(0, frame - 6) * 0.18);
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(Math.atan2(dirY, dirX));
-  ctx.globalCompositeOperation = "lighter";
-  ctx.globalAlpha = alpha * 0.16;
-  ctx.fillStyle = accent;
-  ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.arc(0, 0, radius, -0.55, 0.55);
-  ctx.closePath();
-  ctx.fill();
-  ctx.globalAlpha = alpha * 0.95;
-  ctx.strokeStyle = accent;
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.arc(0, 0, radius, -0.55, 0.55);
-  ctx.stroke();
-  ctx.globalAlpha = alpha;
-  ctx.strokeStyle = "#ffffff";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.arc(0, 0, radius - 4, -0.48, 0.48);
-  ctx.stroke();
-  ctx.fillStyle = "#ffffff";
-  const tipX = Math.round(Math.cos(0.55) * radius);
-  const tipY = Math.round(Math.sin(0.55) * radius);
-  ctx.fillRect(tipX - 1, tipY - 1, 3, 3);
-  ctx.fillRect(tipX - 1, -tipY - 1, 3, 3);
   ctx.restore();
 }
 

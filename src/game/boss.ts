@@ -33,7 +33,7 @@ export function damageBoss(b: BossState, damage: number, stagger = false): numbe
   if (stagger) { b.phase = "recover"; b.timer = 90; }
   return EV_BOSS_HIT;
 }
-export function updateBoss(arena: BossArena, b: BossState, p: Player, hits: (box: Box) => boolean): { events: number; lethal: boolean } {
+export function updateBoss(arena: BossArena, b: BossState, p: Player, hits: (box: Box) => boolean, absorbHit: (boss: BossState) => boolean = () => false): { events: number; lethal: boolean } {
   let events = 0;
   if (b.phase === "defeated") return { events, lethal: false };
   if (b.phase === "dormant") {
@@ -82,6 +82,7 @@ export function updateBoss(arena: BossArena, b: BossState, p: Player, hits: (box
   const pb = { x: Math.floor(p.x / SUB), y: Math.floor(p.y / SUB) + (p.crouched ? 8 : 0), w: 10, h: p.crouched ? 10 : 18 };
   const hurt = () => {
     if (b.invuln > 0 || p.dashTimer > 0) return;
+    if (absorbHit(b)) { b.invuln = BOSS_RULES.invulnerability; events |= EV_BOSS_HURT; return; }
     b.playerHp--; b.invuln = BOSS_RULES.invulnerability; events |= EV_BOSS_HURT;
     p.vx = (p.x < b.x ? -1 : 1) * 900; p.vy = -700;
   };

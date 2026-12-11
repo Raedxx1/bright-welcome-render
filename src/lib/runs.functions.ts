@@ -5,13 +5,17 @@ import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import type { Database } from "@/integrations/supabase/types";
 import { GAME_VERSION, assertCurrentGameVersion, verifySpeedrun } from "@/game/run";
+import { cardSeedForRun } from "@/game/cards";
+import { CAMPAIGN_LEVELS } from "@/game/level";
 
 const PAGE_SIZE = 50;
 
 const segmentSchema = z.object({
   levelId: z.string().max(20),
   inputRle: z.array(z.number().int().nonnegative()).max(200_000),
-  finalHash: z.string().min(1).max(500),
+  finalHash: z.string().min(1).max(2000),
+  picks: z.array(z.array(z.number().int().min(0).max(4)).max(2)).max(8),
+  exitPick: z.array(z.number().int().min(0).max(4)).max(2),
 });
 
 function publicClient(url: string, key: string) {
@@ -76,7 +80,7 @@ export const submitSpeedrun = createServerFn({ method: "POST" })
     z.object({
       runId: z.string().uuid(),
       videoPath: z.string().min(10).max(300),
-      segments: z.array(segmentSchema).length(5),
+      segments: z.array(segmentSchema).length(CAMPAIGN_LEVELS.length),
     }),
   )
   .handler(async ({ data, context }) => {
@@ -93,7 +97,7 @@ export const submitSpeedrun = createServerFn({ method: "POST" })
     if (!data.videoPath.startsWith(expectedPrefix) || !/\.(webm|mp4)$/.test(data.videoPath)) {
       throw new Error("مسار الفيديو غير صالح");
     }
-    const verified = verifySpeedrun(data.segments);
+    const verified = verifySpeedrun(data.segments, cardSeedForRun(run.id));
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const folder = `${context.userId}/${data.runId}`;
     const fileName = data.videoPath.slice(folder.length + 1);
@@ -111,6 +115,9 @@ export const submitSpeedrun = createServerFn({ method: "POST" })
         finish_frame: segment.finishFrame,
         deaths: segment.deaths,
         final_hash: segment.finalHash,
+        loadout: segment.loadout,
+        picks: segment.picks,
+        exit_pick: segment.exitPick,
       })),
     );
     if (segmentsError) throw new Error("تعذر حفظ سجل التحقق");

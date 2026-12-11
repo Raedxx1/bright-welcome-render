@@ -11,12 +11,14 @@ import {
   type ControlAction,
   type ControlSettings,
 } from "@/game/controls";
-import { IN_AIM_DOWN, IN_AIM_LEFT, IN_AIM_RIGHT, IN_AIM_UP, IN_ATTACK, IN_DASH, IN_DOWN, IN_JUMP, IN_LEFT, IN_RIGHT, IN_UP } from "@/game/input";
+import { IN_AIM_DOWN, IN_AIM_LEFT, IN_AIM_RIGHT, IN_AIM_UP, IN_ATTACK, IN_RANGED, IN_DASH, IN_DOWN, IN_JUMP, IN_LEFT, IN_RIGHT, IN_UP } from "@/game/input";
 import { TEST_ROOM, WORLDS, CAMPAIGN_LEVELS, PRACTICE_LEVELS, type Level } from "@/game/level";
 import { audio, loadAudioSettings, DEFAULT_AUDIO, type AudioSettings } from "@/game/audio";
 import { InputRecorder, verifyReplay } from "@/game/recorder";
 import { Renderer, VIEW_H, VIEW_W } from "@/game/render";
 import {
+  chooseChest,
+  completeTransition,
   consumeSteps,
   createSim,
   formatTime,
@@ -25,6 +27,7 @@ import {
   EV_PLAYER_SHOT, EV_CHARGE_READY, EV_FINISHER,
   EV_BOMB,
   EV_CHECKPOINT,
+  EV_CHEST_OPEN,
   EV_DASH,
   EV_DIE,
   EV_FINISH,
@@ -33,6 +36,10 @@ import {
   EV_SPRING,
   EV_SWITCH,
   EV_WALLJUMP,
+  EV_SHIELD_ABSORB,
+  EV_EARTHQUAKE,
+  EV_FALL_SAVE,
+  EV_PLATFORM_RIDE,
   PW,
   PH,
   SUB,
@@ -42,11 +49,21 @@ import { AR } from "@/game/strings.ar";
 import { RunVideoRecorder } from "@/game/video";
 import { DEFAULT_SKIN, SKINS, SKIN_STORAGE_KEY, isSkinId, skinById, type SkinId } from "@/game/skins";
 import { shouldPauseForFullscreenExit, shouldPauseForVisibility, type PauseReason } from "@/game/pause";
-import { BOSS_SEEN_KEY, cinematicLine, createCinematic, advanceCinematic, recordGameplayStep, type BossCinematic, type CinematicKind } from "@/game/bossCinematic";
+import { StageAudio } from "@/game/stageAudio";
+import { BOSS_SEEN_KEYS, cinematicLine, createCinematic, advanceCinematic, cinematicAutoDone, cinematicCard, cinematicChoice, endingScene, skipToChoice, recordGameplayStep, canCompleteAfterCinematic, type BossCinematic, type BossId, type CinematicKind } from "@/game/bossCinematic";
 import { EV_BOSS_HIT, EV_BOSS_HURT, EV_BOSS_DEFEAT } from "@/game/boss";
+import {
+  EV_AIR_BLAST_LG, EV_AIR_BLAST_MD, EV_AIR_BLAST_SM, EV_AIR_DEFEAT, EV_AIR_DODGE,
+  EV_AIR_GUN, EV_AIR_LASER, EV_AIR_MEGA_SIREN, EV_AIR_OVERHEAT, EV_AIR_PHASE, EV_AIR_ROCKET,
+} from "@/game/air";
 import { SkinPreview } from "./SkinPreview";
+import { InstallGame } from "./InstallGame";
 import { MobileControls } from "./MobileControls";
 import { TouchSettings } from "./TouchSettings";
+import { ChestOverlay, CardIcon } from "./ChestOverlay";
+import { PracticeCardPicker } from "./PracticeCardPicker";
+import { CARD_DEFS, CARD_SEASON_SEED, cardSeedForRun, cardStats, emptyLoadout, type Loadout } from "@/game/cards";
+import { ENDING_FLAGS_KEY, NO_ENDINGS, DISCOVERED_CARDS_KEY, cyclePracticeCard, endingUnlocked, parseDiscoveredCards, PRACTICE_CARD_LIMIT, nextLevelLoadout, parseEndingFlags, serializeEndingFlags, withEnding, type EndingFlags, type EndingId } from "@/game/progression";
 import { TouchInputs, DEFAULT_TOUCH, loadTouchSettings, saveTouchSettings, type TouchSettings as TouchPreferences } from "@/game/touchControls";
 import type { SegmentPayload } from "@/game/run";
 import { supabase } from "@/integrations/supabase/client";
@@ -60,6 +77,7 @@ const ACTION_INPUT: Record<ControlAction, number> = {
   jump: IN_JUMP,
   dash: IN_DASH,
   attack: IN_ATTACK,
+  ranged: IN_RANGED,
 };
 
 const ACTION_LABEL: Record<ControlAction, string> = {
@@ -69,7 +87,8 @@ const ACTION_LABEL: Record<ControlAction, string> = {
   down: "تحت",
   jump: "قفز",
   dash: "اندفاع",
-  attack: "ضرب",
+  attack: "ضرب / شحن",
+  ranged: "ضربة بعيدة",
 };
 
 function keysForAction(settings: ControlSettings, action: ControlAction): string[] {
@@ -155,6 +174,11 @@ function positionAimCursor(cursor: HTMLDivElement | null, canvas: HTMLCanvasElem
 }
 
 type Mode = "speedrun" | "practice";
+const bossIdOf = (lv: Level): BossId => (lv.finale ? "xdream_dark" : lv.aerial ? "solatri" : "khashmrita");
+/** Combat music of the final boss follows the phase the sim is in. */
+const darkTrack = (phase: number) => (phase >= 2 ? "dark_p3" : phase >= 1 ? "dark_p2" : "dark_p1");
+/** P1→P2 plays the first fall; P2→P3 plays the reveal and the fall into the Abyss. */
+const transitionScene = (to: number): CinematicKind => (to >= 2 ? "fall2" : "fall1");
 
 interface Split {
   name: string;
@@ -166,6 +190,7 @@ interface Split {
 type Screen =
   | { kind: "menu" }
   | { kind: "select" }
+  | { kind: "practiceCards" }
   | { kind: "top" }
   | { kind: "contest" }
   | { kind: "settings" }
@@ -180,6 +205,7 @@ interface Hud {
   kills: number;
   boost: number;
   switchMask: number;
+  loadout: number[];
 }
 
 type SubmissionState = "idle" | "starting" | "recording" | "uploading" | "pending" | "error";
@@ -193,6 +219,7 @@ interface PendingUpload {
 
 const BEST_KEY = "xdm-best-run";
 const WELCOME_KEY = "xdm-welcome-seen-v1";
+const CAMERA_COMFORT_KEY = "xdm-camera-comfort";
 
 export function GameCanvas() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -225,11 +252,18 @@ export function GameCanvas() {
   const [levelIdx, setLevelIdx] = useState(0);
   const [splits, setSplits] = useState<Split[]>([]);
   const [screen, setScreen] = useState<Screen>({ kind: "menu" });
+  const [practiceLoadout, setPracticeLoadout] = useState<Loadout>(emptyLoadout());
+  const [discoveredCards, setDiscoveredCards] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => {
+    try { setDiscoveredCards(parseDiscoveredCards(localStorage.getItem(DISCOVERED_CARDS_KEY))); } catch { /* Discovery badges stay empty. */ }
+  }, []);
   const [welcomeOpen, setWelcomeOpen] = useState(false);
   const welcomeOpenRef = useRef(false);
   const [combatHud, setCombatHud] = useState({ charge: 0, cooldown: 0 });
-  const [hud, setHud] = useState<Hud>({ frames: 0, deaths: 0, kills: 0, boost: 0, switchMask: 0 });
+  const [hud, setHud] = useState<Hud>({ frames: 0, deaths: 0, kills: 0, boost: 0, switchMask: 0, loadout: emptyLoadout() });
   const [sound, setSound] = useState<AudioSettings>(DEFAULT_AUDIO);
+  const [cameraComfort, setCameraComfort] = useState(true);
+  const cameraComfortRef = useRef(true);
   const [controls, setControls] = useState<ControlSettings>(() => defaultControlSettings());
   const controlsRef = useRef(controls);
   const [aimCursorVisible, setAimCursorVisible] = useState(false);
@@ -242,6 +276,7 @@ export function GameCanvas() {
   const beginRunFn = useServerFn(beginSpeedrun);
   const cancelRunFn = useServerFn(cancelSpeedrun);
   const submitRunFn = useServerFn(submitSpeedrun);
+  const lootSeedRef = useRef(CARD_SEASON_SEED);
   const activeRunRef = useRef<string | null>(null);
   const videoRef = useRef<RunVideoRecorder | null>(null);
   const segmentsRef = useRef<SegmentPayload[]>([]);
@@ -251,30 +286,85 @@ export function GameCanvas() {
   const [cinematic, setCinematic] = useState<BossCinematic | null>(null);
   const bossIntroPlayedRef = useRef(false);
   const bossDefeatPlayedRef = useRef(false);
+  // Client-only hit-stop/slow-mo after the final blow; the sim and recording stay paused meanwhile.
+  const killFreezeRef = useRef(0);
+  const killFreezeDoneRef = useRef(false);
+  const [endings, setEndings] = useState<EndingFlags>(NO_ENDINGS);
+  const endingsRef = useRef<EndingFlags>(NO_ENDINGS);
   const [bossHealth, setBossHealth] = useState<{ hp: number; playerHp: number } | null>(null);
+  const [chest, setChest] = useState<{ offer: number[]; picks: number[]; boss: boolean } | null>(null);
+  const levelPicksRef = useRef<number[][]>([]);
+  const exitPickRef = useRef<number[]>([]);
+  const chestSelectionRef = useRef<number[]>([]);
+  const initialLoadoutRef = useRef<Loadout>(emptyLoadout());
+  const inputBlockedRef = useRef(false);
+  const stageAudioRef = useRef(new StageAudio());
 
   const finishCinematic = () => {
     const scene = cinematicRef.current;
+    const bossId: BossId = scene?.bossId ?? bossIdOf(levelRef.current);
     if (scene?.kind === "intro") {
-      try { localStorage.setItem(BOSS_SEEN_KEY, "seen"); } catch { /* Session still completes the scene. */ }
+      try { localStorage.setItem(BOSS_SEEN_KEYS[bossId], "seen"); } catch { /* Session still completes the scene. */ }
+    }
+    audio.setDuck(false);
+    if (bossId === "solatri" && scene?.kind === "intro") audio.playMusic("solatri_p1");
+    if (bossId === "xdream_dark" && scene?.kind === "intro") audio.playMusic("dark_p1");
+    if ((scene?.kind === "fall1" || scene?.kind === "fall2") && simRef.current.pendingTransition >= 0) {
+      // The untimed scene is over: swap the arena. The verifier does the same with no input.
+      completeTransition(levelRef.current, simRef.current);
+      audio.sfx("airPhase");
+      audio.playMusic(darkTrack(simRef.current.dark?.phase ?? 1));
     }
     cinematicRef.current = null;
     rendererRef.current.cinematic = null;
     keysRef.current = 0; touchInputsRef.current.clear(); mouseButtonsRef.current = 0;
     setCinematic(null);
+    const s = simRef.current;
+    if (scene?.kind === "defeat" && s.pendingChest >= 0) {
+      chestSelectionRef.current = [];
+      setChest({ offer: [...s.pendingOffer], picks: [...s.pendingPicks], boss: !!(s.air || s.boss) });
+    }
   };
   const beginCinematic = (kind: CinematicKind) => {
+    const bossId: BossId = bossIdOf(levelRef.current);
     let seen = false;
-    try { seen = localStorage.getItem(BOSS_SEEN_KEY) === "seen"; } catch { /* First encounter stays unskippable. */ }
-    const scene = createCinematic(kind, skinById(skinRef.current).name, seen);
+    try { seen = localStorage.getItem(BOSS_SEEN_KEYS[bossId]) === "seen"; } catch { /* First encounter stays unskippable. */ }
+    const scene = createCinematic(kind, skinById(skinRef.current).name, seen, bossId);
+    audio.setDuck(true);
+    if (bossId === "solatri") audio.playMusic(kind === "intro" ? "solatri_intro" : "solatri_outro");
+    if (bossId === "xdream_dark" && kind === "fall2") { audio.sfx("boom"); audio.playMusic("dark_reveal"); }
+    else if (bossId === "xdream_dark" && kind !== "fall1") audio.playMusic("dark_intro");
     cinematicRef.current = scene; rendererRef.current.cinematic = scene; setCinematic(scene);
     keysRef.current = 0; touchInputsRef.current.clear(); mouseButtonsRef.current = 0;
   };
   const nextCinematicLine = () => {
     const scene = cinematicRef.current;
-    if (!scene) return;
+    // The final choice waits for one of its two buttons, never for a confirm press.
+    if (!scene || cinematicChoice(scene)) return;
     if (advanceCinematic(scene)) finishCinematic();
-    else setCinematic({ ...scene });
+    else {
+      if (cinematicChoice(scene)) audio.setDuck(false);
+      setCinematic({ ...scene });
+    }
+  };
+  /** Skipping the final boss's defeat scene still stops at the choice. */
+  const skipCinematic = () => {
+    const scene = cinematicRef.current;
+    if (scene && skipToChoice(scene)) { setCinematic({ ...scene }); return; }
+    finishCinematic();
+  };
+  /** The ending is cosmetic and local: saved on this device, never in the sim, the replay or the run. */
+  const chooseEnding = (ending: EndingId) => {
+    const current = cinematicRef.current;
+    if (!current || !cinematicChoice(current)) return;
+    const flags = withEnding(endingsRef.current, ending);
+    endingsRef.current = flags; setEndings(flags);
+    try { localStorage.setItem(ENDING_FLAGS_KEY, serializeEndingFlags(flags)); } catch { /* The ending still plays. */ }
+    const scene = endingScene(ending, current.playerName);
+    audio.setDuck(true);
+    audio.playMusic(ending === "good" ? "dark_good" : "dark_bad");
+    cinematicRef.current = scene; rendererRef.current.cinematic = scene; setCinematic(scene);
+    keysRef.current = 0; touchInputsRef.current.clear(); mouseButtonsRef.current = 0;
   };
 
   useEffect(() => {
@@ -282,6 +372,13 @@ export function GameCanvas() {
     setSound(s);
     audio.setSettings(s);
     setTouchSettings(loadTouchSettings());
+    try {
+      const calm = localStorage.getItem(CAMERA_COMFORT_KEY) !== "off";
+      cameraComfortRef.current = calm;
+      setCameraComfort(calm);
+    } catch {
+      // The comfortable default still applies when storage is unavailable.
+    }
     const savedControls = loadControlSettings();
     controlsRef.current = savedControls;
     setControls(savedControls);
@@ -297,8 +394,10 @@ export function GameCanvas() {
     const b = Number(localStorage.getItem(BEST_KEY));
     if (b > 0) setBest(b);
     try {
+      const flags = parseEndingFlags(localStorage.getItem(ENDING_FLAGS_KEY));
+      endingsRef.current = flags; setEndings(flags);
       const saved = localStorage.getItem(SKIN_STORAGE_KEY);
-      if (isSkinId(saved)) {
+      if (isSkinId(saved) && endingUnlocked(skinById(saved).requires, flags)) {
         skinRef.current = saved;
         setSkinId(saved);
         rendererRef.current = new Renderer(saved);
@@ -308,7 +407,7 @@ export function GameCanvas() {
     }
     const unlock = () => {
       audio.unlock();
-      audio.playMusic(screenRef.current.kind === "play" ? levelRef.current.theme : "menu");
+      audio.playMusic(screenRef.current.kind === "play" ? (levelRef.current.aerial ? "solatri_p1" : levelRef.current.finale ? darkTrack(simRef.current.dark?.phase ?? 0) : levelRef.current.theme) : "menu");
     };
     window.addEventListener("pointerdown", unlock);
     window.addEventListener("keydown", unlock);
@@ -328,6 +427,16 @@ export function GameCanvas() {
     const next = { ...sound, ...patch };
     setSound(next);
     audio.setSettings(next);
+  };
+
+  const changeCameraComfort = (enabled: boolean) => {
+    cameraComfortRef.current = enabled;
+    setCameraComfort(enabled);
+    try {
+      localStorage.setItem(CAMERA_COMFORT_KEY, enabled ? "on" : "off");
+    } catch {
+      // The setting still works for this session.
+    }
   };
 
   const dismissWelcome = () => {
@@ -358,6 +467,7 @@ export function GameCanvas() {
   };
 
   const chooseSkin = (id: SkinId) => {
+    if (!endingUnlocked(skinById(id).requires, endingsRef.current)) return;
     skinRef.current = id;
     setSkinId(id);
     rendererRef.current = new Renderer(id);
@@ -413,22 +523,25 @@ export function GameCanvas() {
     }
   }, []);
 
-  const loadLevel = useCallback((lv: Level) => {
+  const loadLevel = useCallback((lv: Level, initialLoadout: readonly number[] = emptyLoadout()) => {
     pausedRef.current = false;
     setPaused(false);
     setFullscreenMessage("");
-    cinematicRef.current = null; setCinematic(null); setBossHealth(null);
-    bossIntroPlayedRef.current = false; bossDefeatPlayedRef.current = false;
+    cinematicRef.current = null; setCinematic(null); setBossHealth(null); setChest(null);
+    levelPicksRef.current = []; exitPickRef.current = []; chestSelectionRef.current = [];
+    initialLoadoutRef.current = [...initialLoadout]; inputBlockedRef.current = false; stageAudioRef.current = new StageAudio();
+    // Practice starts at a later phase skip the throne-room intro.
+    bossIntroPlayedRef.current = (lv.finale?.startPhase ?? 0) > 0; bossDefeatPlayedRef.current = false; killFreezeRef.current = 0; killFreezeDoneRef.current = false;
     levelRef.current = lv;
-    simRef.current = createSim(lv);
+    simRef.current = createSim(lv, initialLoadout, lootSeedRef.current);
     recRef.current = new InputRecorder();
     rendererRef.current = new Renderer(skinRef.current);
     keysRef.current = 0;
     touchInputsRef.current.clear();
     runningRef.current = true;
-    setHud({ frames: 0, deaths: 0, kills: 0, boost: 0, switchMask: 0 });
+    setHud({ frames: 0, deaths: 0, kills: 0, boost: 0, switchMask: 0, loadout: [...initialLoadout] });
     setScreen({ kind: "play" });
-    audio.playMusic(lv.theme);
+    audio.playMusic(lv.aerial ? "solatri_intro" : lv.finale ? (lv.finale.startPhase > 0 ? darkTrack(lv.finale.startPhase) : "dark_intro") : lv.theme);
   }, []);
 
   const cancelActiveRun = useCallback(() => {
@@ -460,9 +573,10 @@ export function GameCanvas() {
       });
       pendingUploadRef.current = null;
       setSubmission("pending");
-    } catch {
+    } catch (err) {
       setSubmission("error");
-      setSubmissionError("ما اكتمل رفع الجولة. جرّب مرة ثانية بدون ما تعيد اللعب.");
+      const reason = err instanceof Error && /[\u0600-\u06FF]/.test(err.message) ? ` (${err.message})` : "";
+      setSubmissionError(`ما اكتمل رفع الجولة${reason}. جرّب مرة ثانية بدون ما تعيد اللعب.`);
     }
   }, [submitRunFn]);
 
@@ -519,6 +633,7 @@ export function GameCanvas() {
     try {
       const { runId } = await beginRunFn();
       activeRunRef.current = runId;
+      lootSeedRef.current = cardSeedForRun(runId);
       setMode("speedrun");
       setSplits([]);
       setLevelIdx(0);
@@ -541,12 +656,13 @@ export function GameCanvas() {
 
   const startPractice = useCallback(
     (i: number) => {
+      lootSeedRef.current = crypto.getRandomValues(new Uint32Array(1))[0] ?? CARD_SEASON_SEED;
       setMode("practice");
       setSplits([]);
       setLevelIdx(i);
-      loadLevel(PRACTICE_LEVELS[i] ?? TEST_ROOM);
+      loadLevel(PRACTICE_LEVELS[i] ?? TEST_ROOM, practiceLoadout);
     },
-    [loadLevel],
+    [loadLevel, practiceLoadout],
   );
 
   const toMenu = useCallback(() => {
@@ -570,14 +686,14 @@ export function GameCanvas() {
     }
     setLevelIdx(ni);
     if (mode === "practice") setSplits([]);
-    loadLevel(lv);
+    loadLevel(lv, nextLevelLoadout(mode, simRef.current.loadout));
   }, [levelIdx, levels, mode, loadLevel, toMenu]);
 
   const restart = useCallback(() => {
     if (mode === "speedrun") void startSpeedrun();
     else {
       setSplits([]);
-      loadLevel(level);
+      loadLevel(level, initialLoadoutRef.current);
     }
   }, [mode, level, startSpeedrun, loadLevel]);
 
@@ -592,6 +708,8 @@ export function GameCanvas() {
           levelId: level.id,
           inputRle: recRef.current.encode(),
           finalHash: hashState(simRef.current),
+          picks: levelPicksRef.current.map(choices => [...choices]),
+          exitPick: [...exitPickRef.current],
         });
       }
       if (isLast) {
@@ -609,6 +727,43 @@ export function GameCanvas() {
   );
   const onFinishRef = useRef(onFinish);
   onFinishRef.current = onFinish;
+
+  const selectChestCard = useCallback((index: number) => {
+    const s = simRef.current;
+    const pickedCard = s.pendingOffer[index];
+    if (s.pendingChest < 0 || pickedCard === undefined) return;
+    const pickedId = CARD_DEFS[pickedCard]?.id;
+    if (pickedId) setDiscoveredCards(current => {
+      if (current.has(pickedId)) return current;
+      const next = new Set(current); next.add(pickedId);
+      try { localStorage.setItem(DISCOVERED_CARDS_KEY, JSON.stringify([...next])); } catch { /* Badge only. */ }
+      return next;
+    });
+    const wasFinished = s.finished;
+    chooseChest(s, index);
+    const selection = [...chestSelectionRef.current, index];
+    chestSelectionRef.current = selection;
+    rendererRef.current.onEvents(s, window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    setHud(current => ({ ...current, loadout: [...s.loadout] }));
+    if (s.pendingChest >= 0) {
+      setChest({ offer: [...s.pendingOffer], picks: [...s.pendingPicks], boss: !!(s.air || s.boss) });
+      return;
+    }
+    if (wasFinished) exitPickRef.current = selection;
+    else levelPicksRef.current.push(selection);
+    chestSelectionRef.current = [];
+    setChest(null);
+    keysRef.current = 0; touchInputsRef.current.clear(); mouseButtonsRef.current = 0;
+    inputBlockedRef.current = true;
+    if (wasFinished && canCompleteAfterCinematic(s, cinematicRef.current, bossDefeatPlayedRef.current)) {
+      onFinishRef.current({
+        name: levelRef.current.name,
+        frames: s.finishFrame,
+        deaths: s.deaths,
+        verified: verifyReplay(levelRef.current, recRef.current.frames, hashState(s), initialLoadoutRef.current, levelPicksRef.current, exitPickRef.current, s.lootSeed),
+      });
+    }
+  }, []);
 
   // keyboard
   const screenRef = useRef(screen);
@@ -633,6 +788,10 @@ export function GameCanvas() {
         if (e.target instanceof HTMLElement && e.target.closest("button")) return;
         e.preventDefault();
         if (!e.repeat) nextCinematicLine();
+        return;
+      }
+      if (simRef.current.pendingChest >= 0) {
+        if (e.code === "Escape") e.preventDefault();
         return;
       }
       if (e.code === "Escape") {
@@ -757,7 +916,8 @@ export function GameCanvas() {
           const focused = buttons.find((button) => button === document.activeElement);
           (focused ?? buttons[0])?.click();
         }
-        if (padBack && !uiPad.back && screenRef.current.kind !== "menu") {
+        // The dash button doubles as "back"; never let a held dash throw away a speedrun between stages.
+        if (padBack && !uiPad.back && screenRef.current.kind !== "menu" && screenRef.current.kind !== "levelDone") {
           if (pausedRef.current) actionsRef.current.resumeGame();
           else actionsRef.current.toMenu();
         }
@@ -778,8 +938,29 @@ export function GameCanvas() {
         acc = 0;
         const scene = cinematicRef.current;
         scene.elapsed += dt;
-        if (padConfirm && !uiPad.confirm) nextCinematicLine();
+        if (cinematicChoice(scene)) {
+          // Gamepad: left/right moves between the two endings, confirm picks the focused one.
+          const buttons = Array.from(areaRef.current?.querySelectorAll<HTMLButtonElement>("[data-ending]") ?? []);
+          const index = buttons.findIndex((button) => button === document.activeElement);
+          if ((padLeft && !uiPad.left) || (padRight && !uiPad.right)) buttons[(index + 1) % Math.max(1, buttons.length)]?.focus();
+          else if (padConfirm && !uiPad.confirm && index >= 0) buttons[index]?.click();
+        } else if (padConfirm && !uiPad.confirm) nextCinematicLine();
+        if (cinematicRef.current && cinematicAutoDone(cinematicRef.current)) finishCinematic();
         if (++hudTick % 6 === 0 && cinematicRef.current) setCinematic({ ...cinematicRef.current });
+      } else if (runningRef.current && killFreezeRef.current > 0) {
+        acc = 0;
+        killFreezeRef.current -= dt;
+        if (killFreezeRef.current <= 0 && !bossDefeatPlayedRef.current) {
+          killFreezeRef.current = 0;
+          audio.setDuck(false);
+          bossDefeatPlayedRef.current = true; beginCinematic("defeat");
+        }
+      } else if (runningRef.current && s.pendingTransition >= 0) {
+        // A halted phase transition always goes through its untimed scene.
+        acc = 0;
+        beginCinematic(transitionScene(s.pendingTransition));
+      } else if (runningRef.current && s.pendingChest >= 0) {
+        acc = 0;
       } else if (runningRef.current) {
         acc += dt;
         const { steps, rest } = consumeSteps(acc);
@@ -789,8 +970,12 @@ export function GameCanvas() {
           const gamepadInput = readGamepadInput(controlsRef.current);
           const mouseInput = readMouseInput(controlsRef.current, mouseButtonsRef.current);
           let input = keysRef.current | touchInputsRef.current.consume() | gamepadInput | mouseInput;
+          if (inputBlockedRef.current) {
+            input = 0;
+            if ((keysRef.current | gamepadInput | mouseInput) === 0) inputBlockedRef.current = false;
+          }
           // A controller's own direction wins; use mouse aim only for keyboard/mouse attacks.
-          const keyboardMouseAttack = ((keysRef.current | mouseInput) & IN_ATTACK) !== 0;
+          const keyboardMouseAttack = ((keysRef.current | mouseInput) & (IN_ATTACK | IN_RANGED)) !== 0 || s.player.charge > 0;
           if (controlsRef.current.mouseAim && gamepadInput === 0 && keyboardMouseAttack) {
             input |= readMouseAimInput(canvas, s, rendererRef.current, aimPointerRef.current);
           }
@@ -813,13 +998,48 @@ export function GameCanvas() {
           if (ev & EV_BOSS_HURT) audio.sfx("die");
           if (ev & EV_BOSS_DEFEAT) audio.sfx("finish");
           if (ev & EV_FINISH) audio.sfx("finish");
-          if (s.events & EV_FINISH) {
-            onFinishRef.current({
-              name: lv.name,
-              frames: s.finishFrame,
-              deaths: s.deaths,
-              verified: verifyReplay(lv, recRef.current.frames, hashState(s)),
-            });
+          if (ev & EV_SHIELD_ABSORB) audio.sfx("shield");
+          if (ev & EV_EARTHQUAKE) audio.sfx("earthquake");
+          if (ev & EV_FALL_SAVE) audio.sfx("fallSave");
+          if (ev & EV_PLATFORM_RIDE) audio.sfx("platform");
+          const stageCues = stageAudioRef.current.sample(lv, s.frame, {
+            x: s.player.x / SUB + PW / 2, y: s.player.y / SUB + PH / 2,
+          });
+          if (stageCues.phase) audio.sfx("phase");
+          if (stageCues.plume) audio.sfx("plume");
+          if (s.air) {
+            const ae = s.air.events;
+            if (ae & EV_AIR_GUN) audio.sfx("airGun");
+            if (ae & EV_AIR_ROCKET) audio.sfx("airRocket");
+            if (ae & EV_AIR_BLAST_SM) audio.sfx("airBlastSm");
+            if (ae & EV_AIR_BLAST_MD) audio.sfx("airBlastMd");
+            if (ae & EV_AIR_BLAST_LG) audio.sfx("airBlastLg");
+            if (ae & EV_AIR_DODGE) audio.sfx("dash");
+            if (ae & EV_AIR_PHASE) audio.sfx("airPhase");
+            if (ae & EV_AIR_OVERHEAT) audio.sfx("airOverheat");
+            if (ae & EV_AIR_MEGA_SIREN) audio.sfx("airSiren");
+            if (ae & EV_AIR_LASER) audio.sfx("airLaser");
+            if (ae & EV_AIR_DEFEAT) audio.sfx("airDefeat");
+            if (s.air.boss.phase === "p2" || s.air.boss.phase === "t12") audio.playMusic("solatri_p2");
+            else if (s.air.boss.phase === "p3" || s.air.boss.phase === "t23") audio.playMusic("solatri_p3");
+            if (!bossIntroPlayedRef.current) {
+              bossIntroPlayedRef.current = true; beginCinematic("intro"); acc = 0; break;
+            }
+            if (s.air.boss.phase === "defeated" && !bossDefeatPlayedRef.current) {
+              bossDefeatPlayedRef.current = true; beginCinematic("defeat"); acc = 0; break;
+            }
+          }
+          if (s.dark?.started && !bossIntroPlayedRef.current) {
+            bossIntroPlayedRef.current = true; beginCinematic("intro"); acc = 0; break;
+          }
+          if (s.dark && s.dark.phase === 2 && !s.dark.cleared) audio.playMusic(s.dark.attack === "blacksun" && s.dark.t < 300 ? "dark_black_sun" : "dark_p3");
+          if (s.pendingTransition >= 0) { audio.sfx("darkFloor"); beginCinematic(transitionScene(s.pendingTransition)); acc = 0; break; }
+          if (s.dark?.cleared && !bossDefeatPlayedRef.current && !killFreezeDoneRef.current) {
+            killFreezeDoneRef.current = true; killFreezeRef.current = reduced ? 1 : 900;
+            audio.sfx("darkKill"); audio.setDuck(true); acc = 0; break;
+          }
+          if (s.dark?.cleared && !bossDefeatPlayedRef.current) {
+            bossDefeatPlayedRef.current = true; beginCinematic("defeat"); acc = 0; break;
           }
           if (s.boss && s.boss.phase !== "dormant" && !bossIntroPlayedRef.current) {
             bossIntroPlayedRef.current = true; beginCinematic("intro"); acc = 0; break;
@@ -827,10 +1047,26 @@ export function GameCanvas() {
           if (s.boss?.phase === "defeated" && !bossDefeatPlayedRef.current) {
             bossDefeatPlayedRef.current = true; beginCinematic("defeat"); acc = 0; break;
           }
+          if ((ev & EV_CHEST_OPEN) !== 0 && s.pendingChest >= 0) {
+            chestSelectionRef.current = [];
+            setChest({ offer: [...s.pendingOffer], picks: [...s.pendingPicks], boss: !!(s.air || s.boss) });
+            acc = 0;
+          }
+          if (s.pendingChest >= 0) { acc = 0; break; }
+        }
+        // Boss defeat and EV_FINISH can share a step. Keep play active for the
+        // entire outro, then finalize once without advancing the replay clock.
+        if (canCompleteAfterCinematic(s, cinematicRef.current, bossDefeatPlayedRef.current)) {
+          onFinishRef.current({
+            name: lv.name,
+            frames: s.finishFrame,
+            deaths: s.deaths,
+            verified: verifyReplay(lv, recRef.current.frames, hashState(s), initialLoadoutRef.current, levelPicksRef.current, exitPickRef.current, s.lootSeed),
+          });
         }
         if (++hudTick % 6 === 0) {
           setCombatHud({ charge: s.player.charge, cooldown: s.player.finisherCooldown });
-          setHud({ frames: s.frame, deaths: s.deaths, kills: s.kills, boost: s.boost, switchMask: s.switchMask });
+          setHud({ frames: s.frame, deaths: s.deaths, kills: s.kills, boost: s.boost, switchMask: s.switchMask, loadout: [...s.loadout] });
           setBossHealth(s.boss && s.boss.phase !== "dormant" ? { hp: s.boss.hp, playerHp: s.boss.playerHp } : null);
         }
       } else acc = 0;
@@ -852,7 +1088,12 @@ export function GameCanvas() {
       }
       ctx.setTransform(displayScale, 0, 0, displayScale, 0, 0);
       ctx.imageSmoothingEnabled = false;
-      rendererRef.current.draw(ctx, lv, s);
+      renderer.reducedMotion = reduced;
+      renderer.cameraComfort = cameraComfortRef.current;
+      // Hit-stop: hold the frame for the first 150 ms, then slow-mo at 20% speed.
+      const freezeMs = killFreezeRef.current;
+      const visualDt = freezeMs > 0 ? (freezeMs > 750 ? 0 : dt * 0.2) : dt;
+      renderer.draw(ctx, lv, s, runningRef.current && !pausedRef.current ? visualDt : 0);
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
@@ -874,7 +1115,7 @@ export function GameCanvas() {
     screen.kind === "play" || screen.kind === "levelDone" || screen.kind === "runDone");
   const levelLabel =
     mode === "speedrun"
-      ? `${level.boss ? "مواجهة أبوخشم" : `${AR.level} ${level.difficulty ?? 1}/${WORLDS.length}`} · ${level.name}`
+      ? `${level.aerial ? "مواجهة سولاتري" : level.finale ? "المواجهة الأخيرة" : level.boss ? "مواجهة أبوخشم" : `${AR.level} ${level.difficulty ?? 1}/${WORLDS.length}`} · ${level.name}`
       : level.name;
   statsRef.current = { baseFrames: doneFrames, baseDeaths: doneDeaths, levelLabel };
 
@@ -924,14 +1165,30 @@ export function GameCanvas() {
             aria-label="ساحة اللعب"
           />
 
+          {playing && chest && (
+            <ChestOverlay levelIndex={Math.max(0, CAMPAIGN_LEVELS.findIndex(entry => entry.id === level.id))} offer={chest.offer} picks={chest.picks} boss={chest.boss} bossName={level.aerial ? "سولاتري" : "خشمريتا"} loadout={[...simRef.current.loadout]} onPick={selectChestCard} />
+          )}
           {playing && cinematic && (
             <div className="pointer-events-none absolute inset-0 z-40" dir="rtl">
               <Button variant="ghost" aria-label="الجملة التالية" className="pointer-events-auto absolute inset-0 h-full w-full rounded-none bg-transparent p-0 hover:bg-transparent" onClick={nextCinematicLine}>
                 <span aria-hidden="true" className="absolute bottom-3 left-3 text-accent">←</span>
               </Button>
               <span className="absolute left-2 top-2 bg-background/90 px-2 py-1 text-[10px] font-bold text-accent md:text-xs">المؤقت متوقف</span>
-              {cinematic.canSkip && <Button variant="secondary" size="sm" className="pointer-events-auto absolute right-2 top-2 h-7 text-xs" onClick={finishCinematic}>تخطي المشهد ←</Button>}
-              <p role="status" className="sr-only">{cinematicLine(cinematic).speaker}: {cinematicLine(cinematic).text}</p>
+              {cinematic.canSkip && !cinematicChoice(cinematic) && !cinematicCard(cinematic) && <Button variant="secondary" size="sm" className="pointer-events-auto absolute right-2 top-2 h-7 text-xs" onClick={skipCinematic}>تخطي المشهد ←</Button>}
+              <p role="status" className="sr-only">{cinematicLine(cinematic).speaker}: {cinematicLine(cinematic).text}{cinematicCard(cinematic)?.title} {cinematicCard(cinematic)?.note}</p>
+              {cinematicChoice(cinematic) && (
+                <div role="group" aria-label="اختر النهاية" onKeyDown={(e) => {
+                  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                  const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("[data-ending]"));
+                  buttons[(buttons.findIndex(b => b === document.activeElement) + 1) % buttons.length]?.focus();
+                }} className="pointer-events-auto absolute inset-x-0 bottom-[8%] flex flex-col items-center gap-2 px-3">
+                  <p className="rounded-md bg-background/80 px-3 py-1 text-xs font-bold text-foreground md:text-base">وش تختار؟</p>
+                  <div className="flex flex-wrap justify-center gap-3">
+                    <Button type="button" data-ending="good" onClick={() => chooseEnding("good")} className="h-auto border-2 border-accent bg-card px-5 py-2 text-sm font-black text-accent hover:bg-accent hover:text-accent-foreground md:px-8 md:py-3 md:text-xl">أرفض</Button>
+                    <Button type="button" data-ending="bad" onClick={() => chooseEnding("bad")} className="h-auto border-2 border-primary bg-card px-5 py-2 text-sm font-black text-primary hover:bg-primary hover:text-primary-foreground md:px-8 md:py-3 md:text-xl">أندمج معك</Button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
           {playing && bossHealth && <p className="sr-only" role="status">صحة خشمريتا: {bossHealth.hp} من 12. صحتك: {bossHealth.playerHp} من 3.</p>}
@@ -1022,6 +1279,7 @@ export function GameCanvas() {
                   🎭 الشخصيات
                 </button>
               </div>
+              <InstallGame />
               {submission === "error" && screen.kind === "menu" && (
                 <p
                   role="alert"
@@ -1092,6 +1350,19 @@ export function GameCanvas() {
                     />
                   </label>
                 ))}
+                <label className="flex min-h-11 cursor-pointer items-start gap-3 border-t border-primary/30 pt-3 text-start">
+                  <input
+                    type="checkbox"
+                    checked={cameraComfort}
+                    onChange={(e) => changeCameraComfort(e.target.checked)}
+                    className="mt-1 size-5 shrink-0 accent-primary"
+                    aria-label="كاميرا هادئة"
+                  />
+                  <span>
+                    <span className="block font-black">كاميرا هادئة</span>
+                    <span className="block text-xs font-bold text-muted-foreground">بدون اهتزاز، ومع انتقال أخف عند تغيير الاتجاه.</span>
+                  </span>
+                </label>
               </div>
               <div className="w-full max-w-md border-y border-primary/30 py-3">
                 <TouchSettings settings={touchSettings} onChange={changeTouchSettings} />
@@ -1194,24 +1465,27 @@ export function GameCanvas() {
               <div className="grid w-full max-w-2xl grid-cols-3 gap-2 md:gap-3">
                 {SKINS.map((sk) => {
                   const chosen = sk.id === skinId;
+                  const locked = !endingUnlocked(sk.requires, endings);
                   return (
                     <button
                       key={sk.id}
                       type="button"
+                      disabled={locked}
+                      aria-label={locked ? `${sk.name} — مقفلة` : undefined}
                       onClick={() => chooseSkin(sk.id)}
                       onPointerEnter={() => setHoverSkin(sk.id)}
                       onPointerLeave={() => setHoverSkin(null)}
                       aria-pressed={chosen}
-                      className={`flex flex-col items-center gap-0.5 rounded-xl border-2 bg-card/80 px-1 py-2 hover:bg-card ${chosen ? "border-accent" : "border-primary/40"}`}
+                      className={`flex flex-col items-center gap-0.5 rounded-xl border-2 bg-card/80 px-1 py-2 hover:bg-card disabled:opacity-60 ${chosen ? "border-accent" : "border-primary/40"}`}
                       style={chosen ? { boxShadow: `0 0 18px -4px ${sk.fx.accent}` } : undefined}
                     >
-                      <SkinPreview skinId={sk.id} active={chosen || hoverSkin === sk.id} />
+                      <span className={locked ? "brightness-0" : undefined}><SkinPreview skinId={sk.id} active={!locked && (chosen || hoverSkin === sk.id)} /></span>
                       <span className="text-sm font-black md:text-base">
-                        {sk.name}
+                        {locked ? "🔒 ؟؟؟" : sk.name}
                         {chosen ? " ✓" : ""}
                       </span>
                       <span className="text-[10px] font-bold text-muted-foreground md:text-xs">
-                        {sk.tag}
+                        {locked ? "اهزم البوس الأخير عشان تفتحها" : sk.tag}
                       </span>
                     </button>
                   );
@@ -1227,6 +1501,9 @@ export function GameCanvas() {
           {screen.kind === "select" && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 overflow-y-auto rounded-xl bg-background/75 p-2 text-center backdrop-blur-sm md:gap-4 md:p-4">
               <p className="text-base font-black text-accent md:text-4xl">{AR.chooseLevel}</p>
+              <button type="button" onClick={() => setScreen({ kind: "practiceCards" })} className={ghostBtn}>
+                🃏 كروت التدريب · {practiceLoadout.reduce((total, count) => total + count, 0)}/{PRACTICE_CARD_LIMIT}
+              </button>
               <div className="grid w-full max-w-2xl shrink-0 grid-cols-3 gap-1 md:gap-3">
                 {PRACTICE_LEVELS.map((lv, i) => (
                   <Button
@@ -1252,9 +1529,19 @@ export function GameCanvas() {
             </div>
           )}
 
-          {screen.kind === "levelDone" && (
+          {screen.kind === "practiceCards" && (
+            <PracticeCardPicker
+              loadout={practiceLoadout}
+              discovered={discoveredCards}
+              onCycle={index => setPracticeLoadout(current => cyclePracticeCard(current, index))}
+              onClear={() => setPracticeLoadout(emptyLoadout())}
+              onDone={() => setScreen({ kind: "select" })}
+            />
+          )}
+
+          {screen.kind === "levelDone" && !cinematic && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-xl bg-background/80 text-center">
-              <p className="text-3xl font-black text-primary md:text-4xl">{level.boss ? "هزمت أبوخشم!" : AR.levelDone}</p>
+              <p className="text-3xl font-black text-primary md:text-4xl">{level.finale ? "هزمت اكس دريم الأسود!" : level.aerial ? AR.solatriDefeatTitle : level.boss ? "هزمت أبوخشم!" : AR.levelDone}</p>
               <p className="text-xl font-bold">
                 {AR.split}:{" "}
                 <span dir="ltr" className="tabular-nums">
@@ -1279,7 +1566,7 @@ export function GameCanvas() {
               <div className="mt-2 flex flex-wrap justify-center gap-3">
                 {(mode === "speedrun" || levelIdx < PRACTICE_LEVELS.length - 1) && (
                   <Button type="button" onClick={nextLevel} className={`h-auto ${bigBtn}`}>
-                    {levels[levelIdx + 1]?.boss ? "واجه أبوخشم ←" : level.boss ? "كمل للمرحلة الثالثة ←" : AR.next}
+                    {levels[levelIdx + 1]?.finale ? "واجه اكس دريم الأسود ←" : levels[levelIdx + 1]?.aerial ? AR.solatriFaceLabel : levels[levelIdx + 1]?.boss ? "واجه أبوخشم ←" : level.aerial ? AR.solatriNextLabel : level.boss ? "كمل للمرحلة الثالثة ←" : AR.next}
                   </Button>
                 )}
                 {mode === "practice" && (
@@ -1295,7 +1582,7 @@ export function GameCanvas() {
             </div>
           )}
 
-          {screen.kind === "runDone" && (
+          {screen.kind === "runDone" && !cinematic && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-xl bg-background/85 p-3 text-center">
               <p className="text-3xl font-black text-primary md:text-5xl">{AR.runDone}</p>
               <p className="text-3xl font-black text-accent">
@@ -1390,8 +1677,17 @@ export function GameCanvas() {
               <div className="pointer-events-none absolute left-2 top-10 rounded-lg bg-background/80 px-2 py-0.5 text-xs font-black shadow-lg md:left-3 md:top-14 md:px-3 md:py-1 md:text-sm">
                 <span className="text-muted-foreground">قتلى</span>{" "}
                 <span className="tabular-nums text-primary">{hud.kills}</span>{" "}
-                <span className="ml-1 text-emerald-300">+{hud.boost * 4}%</span>
+                <span className="ml-1 text-accent">+{Math.min(35, cardStats(hud.loadout).runPct + hud.boost * cardStats(hud.loadout).killBoostPct)}%</span>
               </div>
+              {hud.loadout.some(count => count > 0) && (
+                <div className="loadout-hud pointer-events-none absolute left-2 top-[4.4rem] flex max-w-56 flex-wrap gap-1 rounded-lg bg-background/80 p-1 md:left-3 md:top-[5.4rem]" aria-label="البطاقات الفعالة">
+                  {CARD_DEFS.map((card, index) => (hud.loadout[index] ?? 0) > 0 && (
+                    <span key={card.id} className="loadout-chip" data-rarity={card.rarity} title={`${card.name} ×${hud.loadout[index]}`} aria-label={`${card.name}، التكديس ${hud.loadout[index]}`}>
+                      <CardIcon id={card.id} /><b>{hud.loadout[index]}</b>
+                    </span>
+                  ))}
+                </div>
+              )}
               <div
                 className="game-level-label pointer-events-none absolute inset-x-0 bottom-3 flex justify-center"
                 data-testid="hud-level"
@@ -1537,7 +1833,7 @@ export function GameCanvas() {
           )}
         </div>
       </div>
-      {playing && !paused && (
+      {playing && !paused && !chest && (
         <div dir="ltr" className="mobile-game-toolbar absolute left-1/2 z-[60] hidden -translate-x-1/2 flex-col items-center gap-1 [@media(pointer:coarse)]:flex">
           <div className="flex gap-2">
             <Button
@@ -1564,7 +1860,7 @@ export function GameCanvas() {
           {fullscreenMessage && <p role="alert" className="max-w-56 rounded-lg bg-background/95 px-2 py-1 text-center text-[10px] font-bold text-destructive">{fullscreenMessage}</p>}
         </div>
       )}
-      {playing && !cinematic && !paused && (
+      {playing && !cinematic && !paused && !chest && (
         <MobileControls settings={touchSettings} inputs={touchInputsRef.current} charge={combatHud.charge} cooldown={combatHud.cooldown} />
       )}
     </div>
